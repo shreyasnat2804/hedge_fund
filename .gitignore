@@ -19,8 +19,9 @@ logs/
 .DS_Store
 *.code-workspace
 
-# Debug scripts
+# Debug / local testing
 debug/
+data/
 
 # Best submissions
 best/
