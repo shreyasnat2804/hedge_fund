@@ -60,4 +60,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--rows-per-chunk", type=int, default=200000, help="Number of rows per processing chunk.")
     parser.add_argument("--chunks-per-run", type=int, default=None, help="Stop after N chunks.")
+    parser.add_argument(
+        "--grouping",
+        choices=["global", "code", "code_horizon"],
+        default="code",
+        help="Model grouping strategy. 'global'=single model, 'code'=per-code, 'code_horizon'=per-(code,horizon).",
+    )
     return parser.parse_args()
