@@ -16,9 +16,10 @@ from .config import CONTEXT_BUFFER_ROWS, SERIES_KEY
 def load_code_data(
     parquet_path: Path,
     code: str,
+    horizon: Optional[int] = None,
     columns: Optional[List[str]] = None,
 ) -> pd.DataFrame:
-    """Load only rows matching a specific code from a parquet file.
+    """Load only rows matching a specific code (and optionally horizon) from parquet.
 
     Uses PyArrow row-group filtering + predicate pushdown to avoid
     loading the full dataset into memory.
@@ -26,12 +27,15 @@ def load_code_data(
     Args:
         parquet_path: Path to the parquet file.
         code: The code value to filter on.
+        horizon: Optional horizon value to additionally filter on.
         columns: Optional list of columns to read. None = all columns.
 
     Returns:
-        DataFrame containing only rows where code == the specified value.
+        DataFrame containing only matching rows.
     """
     filters = [("code", "==", code)]
+    if horizon is not None:
+        filters.append(("horizon", "==", horizon))
     table = pq.read_table(
         str(parquet_path),
         filters=filters,
@@ -54,6 +58,21 @@ def get_unique_codes(parquet_path: Path) -> List[str]:
     table = pq.read_table(str(parquet_path), columns=["code"])
     codes = table.column("code").to_pylist()
     return sorted(set(codes))
+
+
+def get_unique_code_horizons(parquet_path: Path) -> List[Tuple[str, int]]:
+    """Read all unique (code, horizon) pairs from a parquet file.
+
+    Args:
+        parquet_path: Path to the parquet file.
+
+    Returns:
+        Sorted list of (code, horizon) tuples.
+    """
+    table = pq.read_table(str(parquet_path), columns=["code", "horizon"])
+    df = table.to_pandas()
+    pairs = df.drop_duplicates().values.tolist()
+    return sorted((c, int(h)) for c, h in pairs)
 
 
 def limit_df(df: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:

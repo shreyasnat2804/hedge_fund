@@ -19,7 +19,7 @@ from .config import (
     HEAVY_MODELS, SGD_MODELS, TREE_MODELS, RESERVOIR_SIZE,
     VAL_TS_CUTOFF_FRAC, EXPECTED_SUBMISSION_ROWS,
 )
-from .features import load_code_data, get_unique_codes
+from .features import load_code_data, get_unique_codes, get_unique_code_horizons
 from .metrics import verify_submission_df
 
 
@@ -645,13 +645,18 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             return
 
         # =================================================================
-        # PHASE 1: DISCOVER CODES & INITIALIZE
+        # PHASE 1: DISCOVER GROUPS & INITIALIZE
         # =================================================================
-        codes = get_unique_codes(train_parquet)
+        grouping = getattr(args, "grouping", "code")
+
+        if grouping == "code_horizon":
+            groups = get_unique_code_horizons(train_parquet)  # [(code, horizon), ...]
+        else:
+            groups = [(c, None) for c in get_unique_codes(train_parquet)]
 
         if getattr(args, "debug", False):
             max_codes = getattr(args, "max_codes", None) or 20
-            codes = codes[:max_codes]
+            groups = groups[:max_codes]
 
         # Determine which model types to use (just to get names)
         models_template = build_models()
@@ -661,8 +666,9 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
         sgd_names = set(n for n in model_names if n in SGD_MODELS)
 
-        print(f"Per-code pipeline: {len(codes)} codes")
-        print(f"Models per code: {model_names}")
+        group_label = "code_horizon" if grouping == "code_horizon" else "code"
+        print(f"Per-{group_label} pipeline: {len(groups)} groups")
+        print(f"Models per group: {model_names}")
 
         # Global temporal validation cutoff
         ts_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)  # 3061
@@ -676,18 +682,19 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         pipeline_start = time.time()
 
         # =================================================================
-        # PHASE 2: PER-CODE LOOP
+        # PHASE 2: PER-GROUP LOOP
         # =================================================================
-        for code_idx, code in enumerate(codes):
-            code_start = time.time()
-            print(f"\n--- [{code_idx+1}/{len(codes)}] Code: {code} ---")
+        for group_idx, (code, horizon) in enumerate(groups):
+            group_start = time.time()
+            group_tag = f"{code}_h{horizon}" if horizon is not None else code
+            print(f"\n--- [{group_idx+1}/{len(groups)}] {group_tag} ---")
 
             # ----- 1. LOAD -----
-            df_train = load_code_data(train_parquet, code)
+            df_train = load_code_data(train_parquet, code, horizon=horizon)
             print(f"  Train rows: {len(df_train):,}")
 
             if df_train.empty:
-                print(f"  Skipping {code}: no train data")
+                print(f"  Skipping {group_tag}: no train data")
                 continue
 
             # ----- 2. PREPROCESS (fresh scaler, no context_buffer) -----
@@ -706,7 +713,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             print(f"  Train split: {len(train_split):,} | Val split: {len(val_split):,}")
 
             if train_split.empty:
-                print(f"  Skipping {code}: no train rows before cutoff")
+                print(f"  Skipping {group_tag}: no train rows before cutoff")
                 del df_train, train_split, val_split
                 gc.collect()
                 continue
@@ -798,10 +805,10 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     else:
                         code_score = 0.0
 
-                    # Save per-code meta
-                    code_dir = root / "models" / name / "per_code"
-                    code_dir.mkdir(parents=True, exist_ok=True)
-                    (code_dir / f"{code}_meta.txt").write_text(
+                    # Save per-group meta
+                    group_dir = root / "models" / name / f"per_{group_label}"
+                    group_dir.mkdir(parents=True, exist_ok=True)
+                    (group_dir / f"{group_tag}_meta.txt").write_text(
                         f"score: {code_score:.6f}\n"
                     )
 
@@ -815,7 +822,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 del unscaled_val
 
             # ----- 6. PREDICT TEST -----
-            df_test = load_code_data(test_parquet, code)
+            df_test = load_code_data(test_parquet, code, horizon=horizon)
             if not df_test.empty:
                 df_test, _, _, _ = preprocess_data(
                     df_test, is_train=False,
@@ -847,8 +854,8 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 del unscaled_test
 
             # ----- 7. CLEANUP -----
-            elapsed = time.time() - code_start
-            print(f"  Code {code} done ({elapsed:.1f}s)")
+            elapsed = time.time() - group_start
+            print(f"  {group_tag} done ({elapsed:.1f}s)")
             print_ram_usage()
 
             del df_train, train_split, val_split, df_test, models
@@ -915,7 +922,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                              alpha=0.8, linewidth=0.6, label="Ground Truth")
                     plt.plot(all_data[:, 0], all_data[:, 2], color="#d62728",
                              alpha=0.8, linewidth=0.6, label="Prediction")
-                    plt.title(f"Validation: {name} — Per-Code (Score: {final_score:.4f})")
+                    plt.title(f"Validation: {name} — Per-{group_label} (Score: {final_score:.4f})")
                     plt.xlabel("ts_index")
                     plt.ylabel("y_target")
                     plt.legend()
@@ -927,7 +934,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     print(f"  Failed to plot for {name}: {e}")
 
         total_elapsed = time.time() - pipeline_start
-        print(f"\nPer-code pipeline complete ({total_elapsed:.0f}s)")
+        print(f"\nPer-{group_label} pipeline complete ({total_elapsed:.0f}s)")
 
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
