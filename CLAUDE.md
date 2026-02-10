@@ -73,6 +73,15 @@ Training data is streamed via PyArrow `iter_batches` to control memory. Each chu
 - `AutogluonModels/` — Chronos model artifacts
 - `catboost_info/` — CatBoost training artifacts
 
+## Local Testing
+
+Local data lives in `data/` (copied from `~/Desktop/Personal_projects/Hedge_fund/`). Full model runs are slow — **only run on Colab**. Local testing is for **code correctness**, not model quality.
+
+- Always use `debug=True, max_codes=3` and `base_dir="data"` for local runs.
+- Use fast/trivial models for smoke tests (e.g. `Ridge-SGD`, `HistGradientBoosting` with tiny `max_iter`, or a simple Gaussian sampler matching train mean/variance). Don't wait for LightGBM/XGBoost/CatBoost locally.
+- All test artifacts go under `data/models/`, `data/logs/` — the `data/` directory is the debug sandbox.
+- Checks to verify: no crashes, non-zero scores, no NaNs, no duplicate IDs, predictions not all-zero/constant.
+
 ## Instructions
 - Always list the changed files after you are done. I need to updated these manually on Google Drive and I need to know what files to change
 - Always provide code updates by modifying the relevant files in the /memory or /skills directories instead of pasting full blocks in the chat message to manage token usage
