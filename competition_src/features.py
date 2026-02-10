@@ -1,10 +1,59 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import argparse
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import CONTEXT_BUFFER_ROWS, SERIES_KEY
+
+
+# ---------------------------------------------------------------------------
+# Parquet filtered reader for per-code pipeline
+# ---------------------------------------------------------------------------
+
+def load_code_data(
+    parquet_path: Path,
+    code: str,
+    columns: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """Load only rows matching a specific code from a parquet file.
+
+    Uses PyArrow row-group filtering + predicate pushdown to avoid
+    loading the full dataset into memory.
+
+    Args:
+        parquet_path: Path to the parquet file.
+        code: The code value to filter on.
+        columns: Optional list of columns to read. None = all columns.
+
+    Returns:
+        DataFrame containing only rows where code == the specified value.
+    """
+    filters = [("code", "==", code)]
+    table = pq.read_table(
+        str(parquet_path),
+        filters=filters,
+        columns=columns,
+    )
+    return table.to_pandas()
+
+
+def get_unique_codes(parquet_path: Path) -> List[str]:
+    """Read all unique code values from a parquet file without loading full data.
+
+    Reads only the 'code' column and deduplicates in-memory.
+
+    Args:
+        parquet_path: Path to the parquet file.
+
+    Returns:
+        Sorted list of unique code strings.
+    """
+    table = pq.read_table(str(parquet_path), columns=["code"])
+    codes = table.column("code").to_pylist()
+    return sorted(set(codes))
 
 
 def limit_df(df: pd.DataFrame, args: argparse.Namespace) -> pd.DataFrame:
