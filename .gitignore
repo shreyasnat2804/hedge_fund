@@ -1,0 +1,27 @@
+# Data files (too large for git)
+*.parquet
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# Model artifacts
+models/
+AutogluonModels/
+catboost_info/
+logs/
+
+# IDE / OS
+.DS_Store
+*.code-workspace
+
+# Debug scripts
+debug/
+
+# Best submissions
+best/
+best_deduped/
