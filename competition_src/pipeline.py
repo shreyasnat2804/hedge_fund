@@ -17,8 +17,10 @@ from .features import preprocess_data, limit_df
 from .models import build_models, select_models, build_voting_regressor
 from .config import (
     HEAVY_MODELS, SGD_MODELS, TREE_MODELS, RESERVOIR_SIZE,
-    VAL_TS_CUTOFF_FRAC,
+    VAL_TS_CUTOFF_FRAC, EXPECTED_SUBMISSION_ROWS,
 )
+from .features import load_code_data, get_unique_codes
+from .metrics import verify_submission_df
 
 
 def _unscale_features(df: pd.DataFrame, scaler_state: Optional[Dict]) -> pd.DataFrame:
@@ -596,3 +598,347 @@ def run_pipeline_per_model(args: argparse.Namespace) -> None:
         print(f"  Done: {model_name} ({elapsed:.0f}s)")
         if remaining > 0:
             print(f"  Progress: {idx}/{total} models | ETA: ~{eta/60:.0f}min for remaining {remaining}")
+
+
+# ---------------------------------------------------------------------------
+# Per-code pipeline
+# ---------------------------------------------------------------------------
+
+def run_pipeline_per_code(args: argparse.Namespace) -> None:
+    """Train independent models per code and merge predictions.
+
+    For each code:
+        1. Load train rows for this code (PyArrow filtered read)
+        2. Preprocess (features, scaling, lags — all scoped to this code)
+        3. Temporal split: ts_index < cutoff -> train, >= cutoff -> val
+        4. Fit models on train split (no streaming needed — data fits in memory)
+        5. Score on val split
+        6. Load test rows for this code
+        7. Predict and write partial submission
+
+    After all codes:
+        8. Concatenate partial submissions -> final submission.csv
+        9. Verify row count = EXPECTED_SUBMISSION_ROWS
+
+    Memory management:
+        - Only one code's data is in memory at a time
+        - del + gc.collect() between codes
+        - Peak RAM: ~200MB (largest code) + ~500MB (model) = ~700MB
+    """
+    verbose = getattr(args, "verbose", True)
+    log_file = getattr(args, "log_file", "logs/log.txt")
+    base_dir = getattr(args, "base_dir", None)
+
+    original_stdout, original_stderr, log_handle = (None, None, None)
+
+    try:
+        root = Path(base_dir) if base_dir else Path.cwd()
+        log_path = root / log_file
+
+        original_stdout, original_stderr, log_handle = setup_output(str(log_path), verbose)
+
+        train_parquet = root / "train.parquet"
+        test_parquet = root / "test.parquet"
+
+        if not train_parquet.exists() or not test_parquet.exists():
+            print(f"Data files not found in {root}.")
+            return
+
+        # =================================================================
+        # PHASE 1: DISCOVER CODES & INITIALIZE
+        # =================================================================
+        codes = get_unique_codes(train_parquet)
+
+        if getattr(args, "debug", False):
+            max_codes = getattr(args, "max_codes", None) or 20
+            codes = codes[:max_codes]
+
+        # Determine which model types to use (just to get names)
+        models_template = build_models()
+        models_template = select_models(models_template, args)
+        model_names = list(models_template.keys())
+        del models_template
+
+        sgd_names = set(n for n in model_names if n in SGD_MODELS)
+
+        print(f"Per-code pipeline: {len(codes)} codes")
+        print(f"Models per code: {model_names}")
+
+        # Global temporal validation cutoff
+        ts_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)  # 3061
+        print(f"Validation cutoff: ts_index >= {ts_cutoff}")
+
+        # Accumulators across codes
+        val_stats = {name: {"num": 0.0, "den": 0.0} for name in model_names}
+        partial_submissions = {name: [] for name in model_names}
+        val_plot_data = {name: [] for name in model_names}
+
+        pipeline_start = time.time()
+
+        # =================================================================
+        # PHASE 2: PER-CODE LOOP
+        # =================================================================
+        for code_idx, code in enumerate(codes):
+            code_start = time.time()
+            print(f"\n--- [{code_idx+1}/{len(codes)}] Code: {code} ---")
+
+            # ----- 1. LOAD -----
+            df_train = load_code_data(train_parquet, code)
+            print(f"  Train rows: {len(df_train):,}")
+
+            if df_train.empty:
+                print(f"  Skipping {code}: no train data")
+                continue
+
+            # ----- 2. PREPROCESS (fresh scaler, no context_buffer) -----
+            df_train, scaler_state, _, freq_maps = preprocess_data(
+                df_train, is_train=True,
+                scaler_state=None,
+                context_buffer=None,
+                freq_maps=None,
+            )
+
+            # ----- 3. TEMPORAL SPLIT -----
+            train_mask = df_train["ts_index"] < ts_cutoff
+            train_split = df_train[train_mask]
+            val_split = df_train[~train_mask]
+
+            print(f"  Train split: {len(train_split):,} | Val split: {len(val_split):,}")
+
+            if train_split.empty:
+                print(f"  Skipping {code}: no train rows before cutoff")
+                del df_train, train_split, val_split
+                gc.collect()
+                continue
+
+            # ----- 4. BUILD FRESH MODELS & TRAIN -----
+            models = build_models()
+            models = select_models(models, args)
+
+            features = _get_feature_cols(train_split)
+            target = "y_target"
+            weight_col = "weight"
+
+            # Time-weighted sample weights
+            min_ts = train_split["ts_index"].min()
+            max_ts = train_split["ts_index"].max()
+            ts_range = max_ts - min_ts
+            if ts_range > 0:
+                time_factor = (train_split["ts_index"] - min_ts) / ts_range
+            else:
+                time_factor = 0.0
+            multiplier = 1.0 + (2.0 * time_factor)
+
+            train_split = train_split.copy()
+            train_split["weight_time"] = train_split[weight_col] * multiplier
+
+            # Unscaled features for tree models
+            unscaled_train = _unscale_features(train_split, scaler_state)
+
+            y_train = train_split[target]
+            w_train = train_split["weight_time"]
+
+            for name in model_names:
+                if name == "VotingRegressor":
+                    continue
+                t0 = time.time()
+                X_fit = train_split[features] if name in sgd_names else unscaled_train[features]
+                try:
+                    models[name].fit(X_fit, y_train, sample_weight=w_train)
+                except TypeError:
+                    models[name].fit(X_fit, y_train)
+                except Exception as e:
+                    print(f"  {name}: FAILED ({e})")
+                    continue
+                print(f"  {name}: trained ({time.time()-t0:.1f}s)")
+
+            # Build VotingRegressor if requested
+            if "VotingRegressor" in model_names:
+                voter = build_voting_regressor(
+                    models, unscaled_train[features], y_train,
+                    sample_weight=w_train,
+                )
+                if voter is not None:
+                    models["VotingRegressor"] = voter
+                    print(f"  VotingRegressor: built ({len(voter.estimators_)} estimators)")
+
+            del unscaled_train
+            gc.collect()
+
+            # ----- 5. VALIDATE -----
+            if not val_split.empty:
+                unscaled_val = _unscale_features(val_split, scaler_state)
+                y_val = val_split[target].values
+                w_val = val_split[weight_col].values
+                ts_val = val_split["ts_index"].values
+
+                for name in model_names:
+                    if name not in models:
+                        continue
+                    X_pred = val_split[features] if name in sgd_names else unscaled_val[features]
+                    try:
+                        preds = models[name].predict(X_pred)
+                    except Exception:
+                        preds = np.zeros(len(val_split))
+
+                    if hasattr(preds, "values"):
+                        preds = preds.values
+
+                    # Accumulate global weighted RMSE components
+                    diff_sq = (y_val - preds) ** 2
+                    val_stats[name]["num"] += np.sum(w_val * diff_sq)
+                    val_stats[name]["den"] += np.sum(w_val * (y_val ** 2))
+
+                    # Per-code score
+                    code_den = np.sum(w_val * (y_val ** 2))
+                    if code_den > 0:
+                        code_score = np.sqrt(1.0 - np.clip(
+                            np.sum(w_val * diff_sq) / code_den, 0.0, 1.0
+                        ))
+                    else:
+                        code_score = 0.0
+
+                    # Save per-code meta
+                    code_dir = root / "models" / name / "per_code"
+                    code_dir.mkdir(parents=True, exist_ok=True)
+                    (code_dir / f"{code}_meta.txt").write_text(
+                        f"score: {code_score:.6f}\n"
+                    )
+
+                    # Sample for plotting
+                    mask = np.random.rand(len(preds)) < 0.1
+                    if mask.any():
+                        val_plot_data[name].append(
+                            np.column_stack((ts_val[mask], y_val[mask], preds[mask]))
+                        )
+
+                del unscaled_val
+
+            # ----- 6. PREDICT TEST -----
+            df_test = load_code_data(test_parquet, code)
+            if not df_test.empty:
+                df_test, _, _, _ = preprocess_data(
+                    df_test, is_train=False,
+                    scaler_state=scaler_state,
+                    context_buffer=None,
+                    freq_maps=freq_maps,
+                )
+
+                test_features = _get_feature_cols(df_test)
+                ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
+                unscaled_test = _unscale_features(df_test, scaler_state)
+
+                for name in model_names:
+                    if name not in models:
+                        continue
+                    X_pred = df_test[test_features] if name in sgd_names else unscaled_test[test_features]
+                    try:
+                        preds = models[name].predict(X_pred)
+                    except Exception:
+                        preds = np.zeros(len(df_test))
+
+                    if hasattr(preds, "values"):
+                        preds = preds.values
+
+                    partial_submissions[name].append(
+                        pd.DataFrame({"id": ids, "prediction": preds})
+                    )
+
+                del unscaled_test
+
+            # ----- 7. CLEANUP -----
+            elapsed = time.time() - code_start
+            print(f"  Code {code} done ({elapsed:.1f}s)")
+            print_ram_usage()
+
+            del df_train, train_split, val_split, df_test, models
+            gc.collect()
+
+        # =================================================================
+        # PHASE 3: MERGE SUBMISSIONS & SAVE RESULTS
+        # =================================================================
+        print(f"\n{'='*60}")
+        print("Merging submissions and saving results...")
+        print(f"{'='*60}")
+
+        for name in model_names:
+            if not partial_submissions[name]:
+                print(f"  {name}: no predictions")
+                continue
+
+            merged = pd.concat(partial_submissions[name], ignore_index=True)
+
+            model_dir = root / "models" / name
+            model_dir.mkdir(parents=True, exist_ok=True)
+            merged.to_csv(model_dir / "submission.csv", index=False)
+
+            try:
+                verify_submission_df(merged, EXPECTED_SUBMISSION_ROWS)
+                print(f"  {name}: OK ({len(merged)} rows, {merged['id'].nunique()} unique IDs)")
+            except ValueError as e:
+                print(f"  {name}: WARN — {e}")
+
+            del merged
+
+        # Compute and save overall scores + plots
+        print("\nScores:")
+        for name in model_names:
+            num = val_stats[name]["num"]
+            den = val_stats[name]["den"]
+            if den > 0:
+                final_score = np.sqrt(1.0 - np.clip(num / den, 0.0, 1.0))
+            else:
+                final_score = 0.0
+            print(f"  {name}: {final_score:.6f}")
+
+            model_dir = root / "models" / name
+            model_dir.mkdir(parents=True, exist_ok=True)
+            from datetime import datetime, timezone, timedelta
+            central = timezone(timedelta(hours=-6))
+            timestamp = datetime.now(central).strftime("%Y-%m-%d %H:%M:%S CT")
+            (model_dir / "meta.txt").write_text(
+                f"score: {final_score}\nrun_at: {timestamp}\n"
+            )
+
+            # Plot
+            if val_plot_data[name]:
+                try:
+                    all_data = np.vstack(val_plot_data[name])
+                    if len(all_data) > 100_000:
+                        idx = np.random.choice(len(all_data), 100_000, replace=False)
+                        all_data = all_data[idx]
+                    sort_idx = np.argsort(all_data[:, 0])
+                    all_data = all_data[sort_idx]
+
+                    plt.figure(figsize=(14, 5))
+                    plt.plot(all_data[:, 0], all_data[:, 1], color="#1f77b4",
+                             alpha=0.8, linewidth=0.6, label="Ground Truth")
+                    plt.plot(all_data[:, 0], all_data[:, 2], color="#d62728",
+                             alpha=0.8, linewidth=0.6, label="Prediction")
+                    plt.title(f"Validation: {name} — Per-Code (Score: {final_score:.4f})")
+                    plt.xlabel("ts_index")
+                    plt.ylabel("y_target")
+                    plt.legend()
+                    plt.tight_layout()
+                    plt.savefig(model_dir / "val.png", dpi=150)
+                    plt.close()
+                    del all_data
+                except Exception as e:
+                    print(f"  Failed to plot for {name}: {e}")
+
+        total_elapsed = time.time() - pipeline_start
+        print(f"\nPer-code pipeline complete ({total_elapsed:.0f}s)")
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"Pipeline failed: {e}")
+    finally:
+        if original_stdout is not None:
+            sys.stdout = original_stdout
+        if original_stderr is not None:
+            sys.stderr = original_stderr
+        if log_handle:
+            log_handle.close()
