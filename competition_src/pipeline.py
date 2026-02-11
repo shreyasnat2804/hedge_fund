@@ -71,7 +71,6 @@ def _get_feature_cols(df: pd.DataFrame) -> List[str]:
     """Return the list of feature columns used for model input."""
     encoded_cols = [
         "horizon_ord", "sub_code_freq", "sub_category_freq", "code_freq",
-        "y_lag_1", "y_lag_2", "y_lag_3", "rolling_mean_7", "rolling_std_7",
     ]
     feature_cols = [c for c in df.columns if c.startswith("feature_")]
     extra = [c for c in encoded_cols if c in df.columns]
@@ -690,33 +689,50 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             print(f"\n--- [{group_idx+1}/{len(groups)}] {group_tag} ---")
 
             # ----- 1. LOAD -----
-            df_train = load_code_data(train_parquet, code, horizon=horizon)
-            print(f"  Train rows: {len(df_train):,}")
+            df_all = load_code_data(train_parquet, code, horizon=horizon)
+            print(f"  Total rows: {len(df_all):,}")
 
-            if df_train.empty:
+            if df_all.empty:
                 print(f"  Skipping {group_tag}: no train data")
                 continue
 
-            # ----- 2. PREPROCESS (fresh scaler, no context_buffer) -----
-            df_train, scaler_state, _, freq_maps = preprocess_data(
-                df_train, is_train=True,
+            # ----- 2. SPLIT FIRST (on raw data, before any preprocessing) -----
+            train_mask = df_all["ts_index"] < ts_cutoff
+            df_train_raw = df_all[train_mask].copy()
+            df_val_raw = df_all[~train_mask].copy()
+            del df_all
+
+            print(f"  Train split: {len(df_train_raw):,} | Val split: {len(df_val_raw):,}")
+
+            if df_train_raw.empty:
+                print(f"  Skipping {group_tag}: no train rows before cutoff")
+                del df_train_raw, df_val_raw
+                gc.collect()
+                continue
+
+            # ----- 3. PREPROCESS (scaler/freq learned from train only) -----
+            train_split, scaler_state, _, freq_maps = preprocess_data(
+                df_train_raw, is_train=True,
                 scaler_state=None,
                 context_buffer=None,
                 freq_maps=None,
             )
+            del df_train_raw
 
-            # ----- 3. TEMPORAL SPLIT -----
-            train_mask = df_train["ts_index"] < ts_cutoff
-            train_split = df_train[train_mask]
-            val_split = df_train[~train_mask]
+            # Leakage guard: verify no future data leaked into train
+            assert train_split["ts_index"].max() < ts_cutoff, \
+                f"Leakage: train contains rows at ts_index >= {ts_cutoff}"
 
-            print(f"  Train split: {len(train_split):,} | Val split: {len(val_split):,}")
-
-            if train_split.empty:
-                print(f"  Skipping {group_tag}: no train rows before cutoff")
-                del df_train, train_split, val_split
-                gc.collect()
-                continue
+            if not df_val_raw.empty:
+                val_split, _, _, _ = preprocess_data(
+                    df_val_raw, is_train=False,
+                    scaler_state=scaler_state,
+                    context_buffer=None,
+                    freq_maps=freq_maps,
+                )
+            else:
+                val_split = df_val_raw
+            del df_val_raw
 
             # ----- 4. BUILD FRESH MODELS & TRAIN -----
             models = build_models()
@@ -832,6 +848,14 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 )
 
                 test_features = _get_feature_cols(df_test)
+
+                # Leakage guard: feature parity between train and test
+                train_feats = set(features)
+                test_feats = set(test_features)
+                train_only = train_feats - test_feats
+                if train_only:
+                    raise ValueError(f"Features in train but not test: {train_only}")
+
                 ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
                 unscaled_test = _unscale_features(df_test, scaler_state)
 
@@ -858,7 +882,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             print(f"  {group_tag} done ({elapsed:.1f}s)")
             print_ram_usage()
 
-            del df_train, train_split, val_split, df_test, models
+            del train_split, val_split, df_test, models
             gc.collect()
 
         # =================================================================

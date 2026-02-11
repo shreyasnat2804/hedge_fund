@@ -38,22 +38,11 @@ class FeatureValidator:
                 if inf_report.sum() > 0:
                     raise ValueError("Found Infs in data! Stopping.")
 
-        # 2. Lag Consistency
-        if "y_target" in df.columns and "y_lag_1" in df.columns:
-            print("Verifying Lag Consistency...")
-            y_shifted = df.groupby("code")["y_target"].shift(1)
-            mask = y_shifted.notna()
-            # Align indices 
-            if not mask.any():
-                 print("Lag consistency check skipped (no shiftable data)")
-            else:
-                matches = np.isclose(df.loc[mask, "y_lag_1"], y_shifted[mask], equal_nan=True)
-                if not matches.all():
-                    mismatch_idx = df.loc[mask].index[~matches]
-                    print(f"CRITICAL: Lag mismatch found at indices: {mismatch_idx[:5]}...")
-                    print(df.loc[mismatch_idx[0], ["code", "ts_index", "y_target", "y_lag_1"]])
-                    raise ValueError("Lag consistency check failed!")
-                print("Lag consistency passed.")
+        # 2. Lag Consistency — lag features were removed to fix leakage.
+        #    Warn if they reappear.
+        lag_cols = [c for c in df.columns if c.startswith("y_lag") or c.startswith("rolling_")]
+        if lag_cols:
+            print(f"WARNING: y_target-derived columns found — these cause leakage: {lag_cols}")
 
         # 3. Shape Check (Test Set)
         if dataset_name == "Test":
@@ -65,6 +54,12 @@ class FeatureValidator:
 
     def detect_data_leakage(self, train_df: pd.DataFrame, val_df: pd.DataFrame) -> None:
         print("\n[Validation] Detecting Data Leakage...")
+
+        # Check for forbidden y_target-derived columns
+        forbidden = [c for c in train_df.columns
+                     if c.startswith("y_lag") or c.startswith("rolling_")]
+        if forbidden:
+            raise ValueError(f"y_target-derived features cause leakage: {forbidden}")
 
         for code in train_df["code"].unique():
             if code in val_df["code"].values:

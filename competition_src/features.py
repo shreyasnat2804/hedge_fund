@@ -238,69 +238,6 @@ def _incremental_scale(
     return df, state
 
 
-# ---------------------------------------------------------------------------
-# Helper 4: Lag and rolling features with correct grouping
-# ---------------------------------------------------------------------------
-
-def _build_lag_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Build lag and rolling features grouped by the CORRECT series key.
-
-    Groups by SERIES_KEY = (code, sub_code, horizon) -- the actual time-series
-    unit. The previous code grouped by 'code' alone, which mixed rows from
-    different sub_codes and horizons, producing noise instead of signal.
-
-    Within each group, rows are sorted by ts_index before shifting.
-
-    Features created:
-        - y_lag_1, y_lag_2, y_lag_3: shifted y_target by 1, 2, 3 periods
-        - rolling_mean_7: 7-period rolling mean of y_target
-        - rolling_std_7: 7-period rolling std of y_target
-
-    NaN handling:
-        - Lag NaNs: filled with the per-group median of y_target
-        - Rolling NaNs: backfilled within group, remainder filled with 0
-
-    Args:
-        df: DataFrame with columns: y_target, code, sub_code, horizon, ts_index.
-            MUST contain context_buffer rows prepended for correct cross-chunk lags.
-
-    Returns:
-        DataFrame with 5 new columns added. Same row count as input.
-    """
-    if "y_target" not in df.columns:
-        # Test data without y_target — fill lags with 0
-        for col in ["y_lag_1", "y_lag_2", "y_lag_3", "rolling_mean_7", "rolling_std_7"]:
-            df[col] = np.float32(0.0)
-        return df
-
-    # Ensure sorted within each series for correct shifting
-    df = df.sort_values(SERIES_KEY + ["ts_index"]).reset_index(drop=True)
-
-    g = df.groupby(SERIES_KEY, sort=False)["y_target"]
-
-    df["y_lag_1"] = g.shift(1)
-    df["y_lag_2"] = g.shift(2)
-    df["y_lag_3"] = g.shift(3)
-
-    df["rolling_mean_7"] = g.transform(lambda x: x.rolling(7, min_periods=1).mean())
-    df["rolling_std_7"] = g.transform(lambda x: x.rolling(7, min_periods=1).std())
-
-    # Fill lag NaNs with per-group median
-    group_medians = df.groupby(SERIES_KEY)["y_target"].transform("median")
-    for lag_col in ["y_lag_1", "y_lag_2", "y_lag_3"]:
-        na_mask = df[lag_col].isna()
-        if na_mask.any():
-            df.loc[na_mask, lag_col] = group_medians[na_mask]
-        # Final fallback: any remaining NaN -> 0
-        df[lag_col] = df[lag_col].fillna(0).astype(np.float32)
-
-    # Fill rolling NaNs
-    rolling_cols = ["rolling_mean_7", "rolling_std_7"]
-    for col in rolling_cols:
-        df[col] = df[col].fillna(0).astype(np.float32)
-
-    return df
-
 
 # ---------------------------------------------------------------------------
 # Main entry point
@@ -317,17 +254,16 @@ def preprocess_data(
 
     Processing pipeline:
         1. downcast_floats() -- float64 -> float32 to halve memory
-        2. Prepend context_buffer for lag continuity across chunk boundaries
+        2. Prepend context_buffer for continuity across chunk boundaries
         3. Sort by (code, sub_code, horizon, ts_index) for correct groupby order
         4. Drop feature_ce, feature_cf (too many NaNs to interpolate)
         5. encode_categoricals() -- frequency-encode sub_code, sub_category, code;
            pass horizon as ordinal feature
-        6. Interpolate missing feature values per (code, sub_code, horizon) group
+        6. Interpolate missing feature values per group (forward-only, causal)
         7. Sanitize: inf -> NaN -> 0, clip to [-1e10, 1e10]
         8. _incremental_scale() -- Welford's online z-score normalization
-        9. _build_lag_features() -- lags and rolling stats per correct group
-       10. Slice off context_buffer rows, return only current chunk's rows
-       11. Build new context_buffer: last CONTEXT_BUFFER_ROWS rows per series group
+        9. Slice off context_buffer rows, return only current chunk's rows
+       10. Build new context_buffer: last CONTEXT_BUFFER_ROWS rows per series group
 
     Args:
         df: Raw chunk from parquet. Must have all original columns.
@@ -386,7 +322,7 @@ def preprocess_data(
         group_cols = [c for c in SERIES_KEY if c in combined.columns]
         if group_cols:
             combined[features] = combined.groupby(group_cols)[features].transform(
-                lambda x: x.interpolate(method="linear", limit_direction="both")
+                lambda x: x.interpolate(method="linear", limit_direction="forward")
             )
 
     # 7. Sanitize
@@ -401,8 +337,8 @@ def preprocess_data(
             combined, features, scaler_state, is_train
         )
 
-    # 9. Build lag features (uses SERIES_KEY grouping internally)
-    combined = _build_lag_features(combined)
+    # 9. Lag features REMOVED — they derived from y_target and caused
+    #    train/test mismatch (all zeros at test time = data leakage).
 
     # 10. Slice off context_buffer rows — return only current chunk
     #     Use the _is_current tag (not positional iloc) because sorting
