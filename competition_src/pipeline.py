@@ -1029,10 +1029,14 @@ def _get_model_class(name: str):
 def _preprocess_simple(df, freq_maps=None, is_train=True):
     """Simple preprocessing for global pipeline. No z-score scaling.
 
-    Steps: drop feature_ce/cf, frequency-encode categoricals,
-    fillna(0), clip, downcast to float32.
+    Steps: downcast float64→float32 first (halves memory), drop
+    feature_ce/cf, frequency-encode categoricals, fillna(0), clip.
+    Modifies df in-place to avoid doubling memory.
     """
-    df = df.copy()
+    # Downcast FIRST to halve memory before any other operations
+    float64_cols = df.select_dtypes(include=["float64"]).columns
+    if len(float64_cols) > 0:
+        df[float64_cols] = df[float64_cols].astype(np.float32)
 
     drop_cols = [c for c in ["feature_ce", "feature_cf"] if c in df.columns]
     if drop_cols:
@@ -1057,10 +1061,6 @@ def _preprocess_simple(df, freq_maps=None, is_train=True):
     feature_cols = [c for c in df.columns if c.startswith("feature_")]
     df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0)
     df[feature_cols] = df[feature_cols].clip(-1e10, 1e10)
-
-    float64_cols = df.select_dtypes(include=["float64"]).columns
-    if len(float64_cols) > 0:
-        df[float64_cols] = df[float64_cols].astype(np.float32)
 
     return df, freq_maps
 
@@ -1150,10 +1150,10 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
         w_train_tune = df[train_tune_mask]["weight"]
 
         # =================================================================
-        # PHASE 3: TUNE & TRAIN MODELS
+        # PHASE 3: TUNE, TRAIN, PREDICT — one model at a time
         # =================================================================
         requested = [m.strip() for m in args.models.split(",") if m.strip()]
-        results = {}
+        summary = []  # [(name, val_score, config)]
 
         for model_name in requested:
             print(f"\n{'=' * 60}")
@@ -1220,116 +1220,12 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
             elapsed = time.time() - t0
             print(f"  Val score: {val_score:.6f}  ratio={val_ratio:.6f} ({elapsed:.1f}s)")
 
-            del model
-            gc.collect()
-
-            # ----- RETRAIN on ALL data for submission -----
-            print(f"  Retraining on ALL data ({len(df):,} rows) for submission...")
-            t0 = time.time()
-            final_model = model_class(**best_config)
-            try:
-                final_model.fit(df[features], df["y_target"], sample_weight=df["weight"])
-            except TypeError:
-                final_model.fit(df[features], df["y_target"])
-            elapsed = time.time() - t0
-            print(f"  Done ({elapsed:.1f}s)")
-
-            results[model_name] = {
-                "model": final_model,
-                "config": best_config,
-                "val_score": val_score,
-                "val_preds": val_preds,
-            }
-
-            gc.collect()
-
-        # Free training data views
-        del X_train, y_train, w_train
-        del X_tune, y_tune, w_tune
-        del X_train_tune, y_train_tune, w_train_tune
-        gc.collect()
-
-        # =================================================================
-        # PHASE 4: INFERENCE
-        # =================================================================
-        print(f"\n{'=' * 60}")
-        print("Inference...")
-        print(f"{'=' * 60}")
-
-        print("Loading test data...")
-        test_df = pq.read_table(str(test_parquet)).to_pandas()
-
-        if getattr(args, "debug", False):
-            test_df = limit_df(test_df, args)
-
-        test_df, _ = _preprocess_simple(test_df, freq_maps=freq_maps, is_train=False)
-        test_features = _get_feature_cols(test_df)
-
-        # Feature parity check
-        train_feat_set = set(features)
-        test_feat_set = set(test_features)
-        missing = train_feat_set - test_feat_set
-        if missing:
-            print(f"WARNING: Features in train but not test: {missing}")
-            test_features = sorted(train_feat_set & test_feat_set)
-
-        ids = test_df["id"].values if "id" in test_df.columns else test_df.index.values
-        X_test = test_df[test_features]
-
-        for model_name, info in results.items():
-            model = info["model"]
-            print(f"  Predicting {model_name}...")
-
-            try:
-                preds = model.predict(X_test)
-            except Exception as e:
-                print(f"  FAILED: {e}")
-                preds = np.zeros(len(test_df))
-
-            if hasattr(preds, "values"):
-                preds = preds.values
-
+            # Save val plot
             model_dir = root / "models" / f"global_{model_name}"
             model_dir.mkdir(parents=True, exist_ok=True)
 
-            sub_df = pd.DataFrame({"id": ids, "prediction": preds})
-            sub_df.to_csv(model_dir / "submission.csv", index=False)
-
             try:
-                verify_submission_df(sub_df, EXPECTED_SUBMISSION_ROWS)
-                print(f"    OK ({len(sub_df)} rows, {sub_df['id'].nunique()} unique IDs)")
-            except ValueError as e:
-                print(f"    WARN — {e}")
-
-        del test_df, X_test
-        gc.collect()
-
-        # =================================================================
-        # PHASE 5: SAVE RESULTS & PLOTS
-        # =================================================================
-        print(f"\n{'=' * 60}")
-        print("Results")
-        print(f"{'=' * 60}")
-
-        for model_name, info in results.items():
-            val_score = info["val_score"]
-            print(f"  global_{model_name}: val_score={val_score:.6f}")
-
-            model_dir = root / "models" / f"global_{model_name}"
-            model_dir.mkdir(parents=True, exist_ok=True)
-
-            from datetime import datetime, timezone, timedelta
-            central = timezone(timedelta(hours=-6))
-            timestamp = datetime.now(central).strftime("%Y-%m-%d %H:%M:%S CT")
-            (model_dir / "meta.txt").write_text(
-                f"score: {val_score}\nconfig: {info['config']}\nrun_at: {timestamp}\n"
-            )
-
-            # Validation plot
-            val_preds = info["val_preds"]
-            ts_val = df_val["ts_index"].values
-
-            try:
+                ts_val = df_val["ts_index"].values
                 mask = np.random.rand(len(val_preds)) < 0.1
                 if mask.any():
                     plot_data = np.column_stack((
@@ -1353,6 +1249,72 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
                     del plot_data
             except Exception as e:
                 print(f"  Failed to plot: {e}")
+
+            del model, val_preds
+            gc.collect()
+
+            # ----- RETRAIN on ALL data for submission -----
+            print(f"  Retraining on ALL data ({len(df):,} rows) for submission...")
+            t0 = time.time()
+            final_model = model_class(**best_config)
+            try:
+                final_model.fit(df[features], df["y_target"], sample_weight=df["weight"])
+            except TypeError:
+                final_model.fit(df[features], df["y_target"])
+            elapsed = time.time() - t0
+            print(f"  Done ({elapsed:.1f}s)")
+            print_ram_usage()
+
+            # ----- PREDICT TEST (load once per model, then free) -----
+            print(f"  Loading test data & predicting...")
+            test_df = pq.read_table(str(test_parquet)).to_pandas()
+            if getattr(args, "debug", False):
+                test_df = limit_df(test_df, args)
+            test_df, _ = _preprocess_simple(test_df, freq_maps=freq_maps, is_train=False)
+            test_features = _get_feature_cols(test_df)
+
+            ids = test_df["id"].values if "id" in test_df.columns else test_df.index.values
+
+            try:
+                preds = final_model.predict(test_df[test_features])
+            except Exception as e:
+                print(f"  FAILED: {e}")
+                preds = np.zeros(len(test_df))
+            if hasattr(preds, "values"):
+                preds = preds.values
+
+            sub_df = pd.DataFrame({"id": ids, "prediction": preds})
+            sub_df.to_csv(model_dir / "submission.csv", index=False)
+
+            try:
+                verify_submission_df(sub_df, EXPECTED_SUBMISSION_ROWS)
+                print(f"    OK ({len(sub_df)} rows, {sub_df['id'].nunique()} unique IDs)")
+            except ValueError as e:
+                print(f"    WARN — {e}")
+
+            # Save meta
+            from datetime import datetime, timezone, timedelta
+            central = timezone(timedelta(hours=-6))
+            timestamp = datetime.now(central).strftime("%Y-%m-%d %H:%M:%S CT")
+            (model_dir / "meta.txt").write_text(
+                f"score: {val_score}\nconfig: {best_config}\nrun_at: {timestamp}\n"
+            )
+
+            summary.append((model_name, val_score, best_config))
+
+            # Free model + test data before next model
+            del final_model, test_df, sub_df, preds
+            gc.collect()
+            print_ram_usage()
+
+        # =================================================================
+        # SUMMARY
+        # =================================================================
+        print(f"\n{'=' * 60}")
+        print("Results")
+        print(f"{'=' * 60}")
+        for name, score, _ in summary:
+            print(f"  global_{name}: val_score={score:.6f}")
 
         total_elapsed = time.time() - pipeline_start
         print(f"\nGlobal pipeline complete ({total_elapsed:.0f}s)")
