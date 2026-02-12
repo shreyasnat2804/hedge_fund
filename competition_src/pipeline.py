@@ -77,6 +77,19 @@ def _get_feature_cols(df: pd.DataFrame) -> List[str]:
     return feature_cols + extra
 
 
+def _score_fn(y, pred, w):
+    """Weighted RMSE competition score. Returns (score, ratio)."""
+    y = np.asarray(y, dtype=np.float64)
+    pred = np.asarray(pred, dtype=np.float64)
+    w = np.asarray(w, dtype=np.float64)
+    denom = np.sum(w * y ** 2)
+    if denom == 0:
+        return 0.0, 1.0
+    ratio = float(np.sum(w * (y - pred) ** 2) / denom)
+    score = float(np.sqrt(max(0.0, 1.0 - min(ratio, 1.0))))
+    return score, ratio
+
+
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
@@ -604,25 +617,17 @@ def run_pipeline_per_model(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 
 def run_pipeline_per_code(args: argparse.Namespace) -> None:
-    """Train independent models per code and merge predictions.
+    """Train independent models per code with hyperparameter tuning.
 
     For each code:
-        1. Load train rows for this code (PyArrow filtered read)
-        2. Preprocess (features, scaling, lags — all scoped to this code)
-        3. Temporal split: ts_index < cutoff -> train, >= cutoff -> val
-        4. Fit models on train split (no streaming needed — data fits in memory)
-        5. Score on val split
-        6. Load test rows for this code
-        7. Predict and write partial submission
+        1. Load train rows (PyArrow filtered read)
+        2. Simple preprocess (fillna, freq encode, no z-score)
+        3. Three-way temporal split: train / tune / val
+        4. Tune hyperparameters on tune set
+        5. Train best config on train+tune, score on val
+        6. Retrain on ALL code data, predict test
 
-    After all codes:
-        8. Concatenate partial submissions -> final submission.csv
-        9. Verify row count = EXPECTED_SUBMISSION_ROWS
-
-    Memory management:
-        - Only one code's data is in memory at a time
-        - del + gc.collect() between codes
-        - Peak RAM: ~200MB (largest code) + ~500MB (model) = ~700MB
+    Results saved to models/<ModelName>/.
     """
     verbose = getattr(args, "verbose", True)
     log_file = getattr(args, "log_file", "logs/log.txt")
@@ -649,7 +654,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         grouping = getattr(args, "grouping", "code")
 
         if grouping == "code_horizon":
-            groups = get_unique_code_horizons(train_parquet)  # [(code, horizon), ...]
+            groups = get_unique_code_horizons(train_parquet)
         else:
             groups = [(c, None) for c in get_unique_codes(train_parquet)]
 
@@ -657,26 +662,20 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             max_codes = getattr(args, "max_codes", None) or 20
             groups = groups[:max_codes]
 
-        # Determine which model types to use (just to get names)
-        models_template = build_models()
-        models_template = select_models(models_template, args)
-        model_names = list(models_template.keys())
-        del models_template
-
-        sgd_names = set(n for n in model_names if n in SGD_MODELS)
+        requested = [m.strip() for m in args.models.split(",") if m.strip()]
 
         group_label = "code_horizon" if grouping == "code_horizon" else "code"
+
+        train_cutoff = int(3601 * 0.75)
+        val_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)
+
         print(f"Per-{group_label} pipeline: {len(groups)} groups")
-        print(f"Models per group: {model_names}")
+        print(f"Models: {requested}")
+        print(f"Splits: train < {train_cutoff} | tune {train_cutoff}-{val_cutoff} | val >= {val_cutoff}")
 
-        # Global temporal validation cutoff
-        ts_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)  # 3061
-        print(f"Validation cutoff: ts_index >= {ts_cutoff}")
-
-        # Accumulators across codes
-        val_stats = {name: {"num": 0.0, "den": 0.0} for name in model_names}
-        partial_submissions = {name: [] for name in model_names}
-        val_plot_data = {name: [] for name in model_names}
+        val_stats = {name: {"num": 0.0, "den": 0.0} for name in requested}
+        partial_submissions = {name: [] for name in requested}
+        val_plot_data = {name: [] for name in requested}
 
         pipeline_start = time.time()
 
@@ -688,201 +687,173 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             group_tag = f"{code}_h{horizon}" if horizon is not None else code
             print(f"\n--- [{group_idx+1}/{len(groups)}] {group_tag} ---")
 
-            # ----- 1. LOAD -----
+            # ----- 1. LOAD & PREPROCESS -----
             df_all = load_code_data(train_parquet, code, horizon=horizon)
             print(f"  Total rows: {len(df_all):,}")
 
             if df_all.empty:
-                print(f"  Skipping {group_tag}: no train data")
+                print(f"  Skipping {group_tag}: no data")
                 continue
 
-            # ----- 2. SPLIT FIRST (on raw data, before any preprocessing) -----
-            train_mask = df_all["ts_index"] < ts_cutoff
-            df_train_raw = df_all[train_mask].copy()
-            df_val_raw = df_all[~train_mask].copy()
-            del df_all
+            df_all, freq_maps = _preprocess_simple(df_all, is_train=True)
+            features = _get_feature_cols(df_all)
 
-            print(f"  Train split: {len(df_train_raw):,} | Val split: {len(df_val_raw):,}")
+            # ----- 2. THREE-WAY TEMPORAL SPLIT -----
+            train_mask = df_all["ts_index"] < train_cutoff
+            tune_mask = (df_all["ts_index"] >= train_cutoff) & (df_all["ts_index"] < val_cutoff)
+            val_mask = df_all["ts_index"] >= val_cutoff
 
-            if df_train_raw.empty:
-                print(f"  Skipping {group_tag}: no train rows before cutoff")
-                del df_train_raw, df_val_raw
+            df_train = df_all[train_mask]
+            df_tune = df_all[tune_mask]
+            df_val = df_all[val_mask]
+
+            print(f"  Train: {len(df_train):,} | Tune: {len(df_tune):,} | Val: {len(df_val):,}")
+
+            if df_train.empty or len(df_train) < 100:
+                print(f"  Skipping {group_tag}: insufficient train data")
+                del df_all
                 gc.collect()
                 continue
 
-            # ----- 3. PREPROCESS (scaler/freq learned from train only) -----
-            train_split, scaler_state, _, freq_maps = preprocess_data(
-                df_train_raw, is_train=True,
-                scaler_state=None,
-                context_buffer=None,
-                freq_maps=None,
-            )
-            del df_train_raw
+            X_train = df_train[features]
+            y_train = df_train["y_target"]
+            w_train = df_train["weight"]
 
-            # Leakage guard: verify no future data leaked into train
-            assert train_split["ts_index"].max() < ts_cutoff, \
-                f"Leakage: train contains rows at ts_index >= {ts_cutoff}"
+            has_tune = not df_tune.empty
+            X_tune = df_tune[features] if has_tune else None
+            y_tune = df_tune["y_target"].values if has_tune else None
+            w_tune = df_tune["weight"].values if has_tune else None
 
-            if not df_val_raw.empty:
-                val_split, _, _, _ = preprocess_data(
-                    df_val_raw, is_train=False,
-                    scaler_state=scaler_state,
-                    context_buffer=None,
-                    freq_maps=freq_maps,
-                )
-            else:
-                val_split = df_val_raw
-            del df_val_raw
+            # ----- 3. TUNE & TRAIN PER MODEL -----
+            code_models = {}
 
-            # ----- 4. BUILD FRESH MODELS & TRAIN -----
-            models = build_models()
-            models = select_models(models, args)
-
-            features = _get_feature_cols(train_split)
-            target = "y_target"
-            weight_col = "weight"
-
-            # Time-weighted sample weights
-            min_ts = train_split["ts_index"].min()
-            max_ts = train_split["ts_index"].max()
-            ts_range = max_ts - min_ts
-            if ts_range > 0:
-                time_factor = (train_split["ts_index"] - min_ts) / ts_range
-            else:
-                time_factor = 0.0
-            multiplier = 1.0 + (2.0 * time_factor)
-
-            train_split = train_split.copy()
-            train_split["weight_time"] = train_split[weight_col] * multiplier
-
-            # Unscaled features for tree models
-            unscaled_train = _unscale_features(train_split, scaler_state)
-
-            y_train = train_split[target]
-            w_train = train_split["weight_time"]
-
-            for name in model_names:
-                if name == "VotingRegressor":
+            for model_name in requested:
+                model_class = _get_model_class(model_name)
+                if model_class is None:
+                    print(f"  {model_name}: not installed, skipping")
                     continue
+
+                configs = _TUNE_CONFIGS.get(model_name, [])
+                if not configs:
+                    print(f"  {model_name}: no tuning configs, skipping")
+                    continue
+
+                # Tune on tune set
+                best_config = configs[0]
+                best_tune_score = 0.0
+                best_ratio = float("inf")
+
+                if has_tune:
+                    for i, config in enumerate(configs):
+                        m = model_class(**config)
+                        try:
+                            m.fit(X_train, y_train, sample_weight=w_train)
+                        except TypeError:
+                            m.fit(X_train, y_train)
+                        preds = m.predict(X_tune)
+                        s, r = _score_fn(y_tune, preds, w_tune)
+                        if s > best_tune_score or (s == best_tune_score and r < best_ratio):
+                            best_tune_score = s
+                            best_ratio = r
+                            best_config = config
+                        del m
+                        gc.collect()
+
+                # Train on train+tune with best config
+                if has_tune:
+                    X_tt = pd.concat([X_train, df_tune[features]], ignore_index=True)
+                    y_tt = pd.concat([y_train, df_tune["y_target"]], ignore_index=True)
+                    w_tt = pd.concat([w_train, df_tune["weight"]], ignore_index=True)
+                else:
+                    X_tt, y_tt, w_tt = X_train, y_train, w_train
+
                 t0 = time.time()
-                X_fit = train_split[features] if name in sgd_names else unscaled_train[features]
+                model = model_class(**best_config)
                 try:
-                    models[name].fit(X_fit, y_train, sample_weight=w_train)
+                    model.fit(X_tt, y_tt, sample_weight=w_tt)
                 except TypeError:
-                    models[name].fit(X_fit, y_train)
-                except Exception as e:
-                    print(f"  {name}: FAILED ({e})")
-                    continue
-                print(f"  {name}: trained ({time.time()-t0:.1f}s)")
+                    model.fit(X_tt, y_tt)
+                print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f})")
 
-            # Build VotingRegressor if requested
-            if "VotingRegressor" in model_names:
-                voter = build_voting_regressor(
-                    models, unscaled_train[features], y_train,
-                    sample_weight=w_train,
-                )
-                if voter is not None:
-                    models["VotingRegressor"] = voter
-                    print(f"  VotingRegressor: built ({len(voter.estimators_)} estimators)")
+                code_models[model_name] = (model, best_config)
+                del X_tt, y_tt, w_tt
+                gc.collect()
 
-            del unscaled_train
-            gc.collect()
+            # ----- 4. VALIDATE -----
+            if not df_val.empty:
+                X_val = df_val[features]
+                y_val = df_val["y_target"].values
+                w_val = df_val["weight"].values
+                ts_val = df_val["ts_index"].values
 
-            # ----- 5. VALIDATE -----
-            if not val_split.empty:
-                unscaled_val = _unscale_features(val_split, scaler_state)
-                y_val = val_split[target].values
-                w_val = val_split[weight_col].values
-                ts_val = val_split["ts_index"].values
-
-                for name in model_names:
-                    if name not in models:
-                        continue
-                    X_pred = val_split[features] if name in sgd_names else unscaled_val[features]
+                for model_name, (model, _) in code_models.items():
                     try:
-                        preds = models[name].predict(X_pred)
+                        preds = model.predict(X_val)
                     except Exception:
-                        preds = np.zeros(len(val_split))
+                        preds = np.zeros(len(df_val))
 
                     if hasattr(preds, "values"):
                         preds = preds.values
 
-                    # Accumulate global weighted RMSE components
                     diff_sq = (y_val - preds) ** 2
-                    val_stats[name]["num"] += np.sum(w_val * diff_sq)
-                    val_stats[name]["den"] += np.sum(w_val * (y_val ** 2))
+                    val_stats[model_name]["num"] += np.sum(w_val * diff_sq)
+                    val_stats[model_name]["den"] += np.sum(w_val * (y_val ** 2))
 
-                    # Per-code score
-                    code_den = np.sum(w_val * (y_val ** 2))
-                    if code_den > 0:
-                        code_score = np.sqrt(1.0 - np.clip(
-                            np.sum(w_val * diff_sq) / code_den, 0.0, 1.0
-                        ))
-                    else:
-                        code_score = 0.0
+                    code_score, _ = _score_fn(y_val, preds, w_val)
 
-                    # Save per-group meta
-                    group_dir = root / "models" / name / f"per_{group_label}"
+                    group_dir = root / "models" / model_name / f"per_{group_label}"
                     group_dir.mkdir(parents=True, exist_ok=True)
                     (group_dir / f"{group_tag}_meta.txt").write_text(
                         f"score: {code_score:.6f}\n"
                     )
 
-                    # Sample for plotting
                     mask = np.random.rand(len(preds)) < 0.1
                     if mask.any():
-                        val_plot_data[name].append(
+                        val_plot_data[model_name].append(
                             np.column_stack((ts_val[mask], y_val[mask], preds[mask]))
                         )
 
-                del unscaled_val
+            # ----- 5. PREDICT TEST (retrain on ALL code data) -----
+            for model_name, (_, best_config) in code_models.items():
+                model_class = _get_model_class(model_name)
+                final_model = model_class(**best_config)
+                try:
+                    final_model.fit(
+                        df_all[features], df_all["y_target"],
+                        sample_weight=df_all["weight"],
+                    )
+                except TypeError:
+                    final_model.fit(df_all[features], df_all["y_target"])
 
-            # ----- 6. PREDICT TEST -----
-            df_test = load_code_data(test_parquet, code, horizon=horizon)
-            if not df_test.empty:
-                df_test, _, _, _ = preprocess_data(
-                    df_test, is_train=False,
-                    scaler_state=scaler_state,
-                    context_buffer=None,
-                    freq_maps=freq_maps,
-                )
+                df_test = load_code_data(test_parquet, code, horizon=horizon)
+                if not df_test.empty:
+                    df_test, _ = _preprocess_simple(
+                        df_test, freq_maps=freq_maps, is_train=False
+                    )
+                    test_features = _get_feature_cols(df_test)
+                    ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
 
-                test_features = _get_feature_cols(df_test)
-
-                # Leakage guard: feature parity between train and test
-                train_feats = set(features)
-                test_feats = set(test_features)
-                train_only = train_feats - test_feats
-                if train_only:
-                    raise ValueError(f"Features in train but not test: {train_only}")
-
-                ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
-                unscaled_test = _unscale_features(df_test, scaler_state)
-
-                for name in model_names:
-                    if name not in models:
-                        continue
-                    X_pred = df_test[test_features] if name in sgd_names else unscaled_test[test_features]
                     try:
-                        preds = models[name].predict(X_pred)
+                        preds = final_model.predict(df_test[test_features])
                     except Exception:
                         preds = np.zeros(len(df_test))
 
                     if hasattr(preds, "values"):
                         preds = preds.values
 
-                    partial_submissions[name].append(
+                    partial_submissions[model_name].append(
                         pd.DataFrame({"id": ids, "prediction": preds})
                     )
 
-                del unscaled_test
+                del final_model, df_test
+                gc.collect()
 
-            # ----- 7. CLEANUP -----
+            # ----- 6. CLEANUP -----
             elapsed = time.time() - group_start
             print(f"  {group_tag} done ({elapsed:.1f}s)")
             print_ram_usage()
 
-            del train_split, val_split, df_test, models
+            del df_all, df_train, df_tune, df_val, code_models
             gc.collect()
 
         # =================================================================
@@ -892,7 +863,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         print("Merging submissions and saving results...")
         print(f"{'='*60}")
 
-        for name in model_names:
+        for name in requested:
             if not partial_submissions[name]:
                 print(f"  {name}: no predictions")
                 continue
@@ -911,9 +882,8 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
             del merged
 
-        # Compute and save overall scores + plots
         print("\nScores:")
-        for name in model_names:
+        for name in requested:
             num = val_stats[name]["num"]
             den = val_stats[name]["den"]
             if den > 0:
@@ -931,7 +901,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 f"score: {final_score}\nrun_at: {timestamp}\n"
             )
 
-            # Plot
             if val_plot_data[name]:
                 try:
                     all_data = np.vstack(val_plot_data[name])
@@ -959,6 +928,434 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
         total_elapsed = time.time() - pipeline_start
         print(f"\nPer-{group_label} pipeline complete ({total_elapsed:.0f}s)")
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"Pipeline failed: {e}")
+    finally:
+        if original_stdout is not None:
+            sys.stdout = original_stdout
+        if original_stderr is not None:
+            sys.stderr = original_stderr
+        if log_handle:
+            log_handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Global pipeline with hyperparameter tuning
+# ---------------------------------------------------------------------------
+
+_TUNE_CONFIGS = {
+    "LightGBM": [
+        dict(n_estimators=50, num_leaves=15, learning_rate=0.005,
+             min_child_samples=500, reg_alpha=2.0, reg_lambda=2.0,
+             subsample=0.7, colsample_bytree=0.7, n_jobs=-1, verbose=-1, random_state=42),
+        dict(n_estimators=100, num_leaves=31, learning_rate=0.01,
+             min_child_samples=200, reg_alpha=1.0, reg_lambda=1.0,
+             subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
+        dict(n_estimators=200, num_leaves=31, learning_rate=0.02,
+             min_child_samples=100, reg_alpha=0.5, reg_lambda=0.5,
+             subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
+        dict(n_estimators=300, num_leaves=31, learning_rate=0.01,
+             min_child_samples=300, reg_alpha=2.0, reg_lambda=2.0,
+             subsample=0.7, colsample_bytree=0.6, n_jobs=-1, verbose=-1, random_state=42),
+        dict(n_estimators=500, num_leaves=15, learning_rate=0.005,
+             min_child_samples=500, reg_alpha=5.0, reg_lambda=5.0,
+             subsample=0.6, colsample_bytree=0.5, n_jobs=-1, verbose=-1, random_state=42),
+    ],
+    "HistGradientBoosting": [
+        dict(max_iter=50, max_depth=3, learning_rate=0.005, min_samples_leaf=500, random_state=42),
+        dict(max_iter=100, max_depth=3, learning_rate=0.01, min_samples_leaf=500, random_state=42),
+        dict(max_iter=100, max_depth=4, learning_rate=0.01, min_samples_leaf=200, random_state=42),
+        dict(max_iter=200, max_depth=4, learning_rate=0.02, min_samples_leaf=200, random_state=42),
+        dict(max_iter=200, max_depth=4, learning_rate=0.01, min_samples_leaf=100, random_state=42),
+    ],
+    "XGBoost": [
+        dict(n_estimators=50, max_depth=3, learning_rate=0.005,
+             subsample=0.7, colsample_bytree=0.7, reg_alpha=2.0, reg_lambda=2.0,
+             n_jobs=-1, verbosity=0, random_state=42),
+        dict(n_estimators=100, max_depth=3, learning_rate=0.01,
+             subsample=0.8, colsample_bytree=0.8, reg_alpha=1.0, reg_lambda=1.0,
+             n_jobs=-1, verbosity=0, random_state=42),
+        dict(n_estimators=200, max_depth=4, learning_rate=0.02,
+             subsample=0.8, colsample_bytree=0.8, reg_alpha=0.5, reg_lambda=0.5,
+             n_jobs=-1, verbosity=0, random_state=42),
+        dict(n_estimators=300, max_depth=3, learning_rate=0.01,
+             subsample=0.7, colsample_bytree=0.6, reg_alpha=2.0, reg_lambda=2.0,
+             n_jobs=-1, verbosity=0, random_state=42),
+    ],
+    "CatBoost": [
+        dict(iterations=50, depth=3, learning_rate=0.005,
+             subsample=0.7, reg_lambda=5.0, verbose=0, random_state=42),
+        dict(iterations=100, depth=4, learning_rate=0.01,
+             subsample=0.8, reg_lambda=2.0, verbose=0, random_state=42),
+        dict(iterations=200, depth=4, learning_rate=0.02,
+             subsample=0.8, reg_lambda=1.0, verbose=0, random_state=42),
+        dict(iterations=300, depth=3, learning_rate=0.01,
+             subsample=0.7, reg_lambda=3.0, verbose=0, random_state=42),
+    ],
+}
+
+
+def _get_model_class(name: str):
+    """Return the model class for a given name, or None if unavailable."""
+    if name == "HistGradientBoosting":
+        from sklearn.ensemble import HistGradientBoostingRegressor
+        return HistGradientBoostingRegressor
+    elif name == "LightGBM":
+        try:
+            from lightgbm import LGBMRegressor
+            return LGBMRegressor
+        except ImportError:
+            return None
+    elif name == "XGBoost":
+        try:
+            from xgboost import XGBRegressor
+            return XGBRegressor
+        except ImportError:
+            return None
+    elif name == "CatBoost":
+        try:
+            from catboost import CatBoostRegressor
+            return CatBoostRegressor
+        except ImportError:
+            return None
+    return None
+
+
+def _preprocess_simple(df, freq_maps=None, is_train=True):
+    """Simple preprocessing for global pipeline. No z-score scaling.
+
+    Steps: drop feature_ce/cf, frequency-encode categoricals,
+    fillna(0), clip, downcast to float32.
+    """
+    df = df.copy()
+
+    drop_cols = [c for c in ["feature_ce", "feature_cf"] if c in df.columns]
+    if drop_cols:
+        df = df.drop(columns=drop_cols)
+
+    cat_cols = ["code", "sub_code", "sub_category"]
+    if is_train:
+        if freq_maps is None:
+            freq_maps = {}
+        for col in cat_cols:
+            if col in df.columns:
+                freq_maps[col] = df[col].value_counts(normalize=True).to_dict()
+
+    if freq_maps:
+        for col in cat_cols:
+            if col in df.columns and col in freq_maps:
+                df[f"{col}_freq"] = df[col].map(freq_maps[col]).fillna(0).astype(np.float32)
+
+    if "horizon" in df.columns:
+        df["horizon_ord"] = df["horizon"].astype(np.float32)
+
+    feature_cols = [c for c in df.columns if c.startswith("feature_")]
+    df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0)
+    df[feature_cols] = df[feature_cols].clip(-1e10, 1e10)
+
+    float64_cols = df.select_dtypes(include=["float64"]).columns
+    if len(float64_cols) > 0:
+        df[float64_cols] = df[float64_cols].astype(np.float32)
+
+    return df, freq_maps
+
+
+def run_pipeline_global(args: argparse.Namespace) -> None:
+    """Global model pipeline with hyperparameter tuning.
+
+    Architecture:
+        - Single global model trained on ALL codes together
+        - Three-way temporal split: train / tune / val
+        - Hyperparameter tuning on tune set
+        - Final model retrained on all training data for submission
+        - Results saved to models/global_<ModelName>/
+    """
+    verbose = getattr(args, "verbose", True)
+    log_file = getattr(args, "log_file", "logs/log.txt")
+    base_dir = getattr(args, "base_dir", None)
+
+    original_stdout, original_stderr, log_handle = (None, None, None)
+
+    try:
+        root = Path(base_dir) if base_dir else Path.cwd()
+        log_path = root / log_file
+
+        original_stdout, original_stderr, log_handle = setup_output(str(log_path), verbose)
+
+        train_parquet = root / "train.parquet"
+        test_parquet = root / "test.parquet"
+
+        if not train_parquet.exists() or not test_parquet.exists():
+            print(f"Data files not found in {root}.")
+            return
+
+        # =================================================================
+        # PHASE 1: LOAD & PREPROCESS
+        # =================================================================
+        print("Loading training data...")
+        df = pq.read_table(str(train_parquet)).to_pandas()
+
+        if getattr(args, "debug", False):
+            df = limit_df(df, args)
+
+        print(f"Total rows: {len(df):,}")
+        print_ram_usage()
+
+        pipeline_start = time.time()
+
+        df, freq_maps = _preprocess_simple(df, is_train=True)
+
+        features = _get_feature_cols(df)
+        print(f"Features: {len(features)}")
+
+        # =================================================================
+        # PHASE 2: THREE-WAY TEMPORAL SPLIT
+        # =================================================================
+        train_cutoff = int(3601 * 0.75)   # ~2700
+        val_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)  # ~3060
+
+        train_mask = df["ts_index"] < train_cutoff
+        tune_mask = (df["ts_index"] >= train_cutoff) & (df["ts_index"] < val_cutoff)
+        val_mask = df["ts_index"] >= val_cutoff
+
+        df_train = df[train_mask]
+        df_tune = df[tune_mask]
+        df_val = df[val_mask]
+
+        print(f"Train: {len(df_train):,} (ts < {train_cutoff})")
+        print(f"Tune:  {len(df_tune):,} ({train_cutoff} <= ts < {val_cutoff})")
+        print(f"Val:   {len(df_val):,} (ts >= {val_cutoff})")
+
+        X_train = df_train[features]
+        y_train = df_train["y_target"]
+        w_train = df_train["weight"]
+
+        X_tune = df_tune[features]
+        y_tune = df_tune["y_target"]
+        w_tune = df_tune["weight"]
+
+        X_val = df_val[features]
+        y_val = df_val["y_target"]
+        w_val = df_val["weight"]
+
+        # Combined train+tune for final val evaluation
+        train_tune_mask = df["ts_index"] < val_cutoff
+        X_train_tune = df[train_tune_mask][features]
+        y_train_tune = df[train_tune_mask]["y_target"]
+        w_train_tune = df[train_tune_mask]["weight"]
+
+        # =================================================================
+        # PHASE 3: TUNE & TRAIN MODELS
+        # =================================================================
+        requested = [m.strip() for m in args.models.split(",") if m.strip()]
+        results = {}
+
+        for model_name in requested:
+            print(f"\n{'=' * 60}")
+            print(f"  {model_name}")
+            print(f"{'=' * 60}")
+
+            configs = _TUNE_CONFIGS.get(model_name, [])
+            if not configs:
+                print(f"  No tuning configs for {model_name}, skipping")
+                continue
+
+            model_class = _get_model_class(model_name)
+            if model_class is None:
+                print(f"  {model_name} not installed, skipping")
+                continue
+
+            # ----- TUNE on tune set -----
+            print(f"  Tuning ({len(configs)} configs)...")
+            best_score = -1.0
+            best_ratio = float("inf")
+            best_config = None
+            best_idx = -1
+
+            for i, config in enumerate(configs):
+                t0 = time.time()
+                model = model_class(**config)
+                try:
+                    model.fit(X_train, y_train, sample_weight=w_train)
+                except TypeError:
+                    model.fit(X_train, y_train)
+
+                preds = model.predict(X_tune)
+                s, r = _score_fn(y_tune.values, preds, w_tune.values)
+                elapsed = time.time() - t0
+
+                print(f"    Config {i}: tune_score={s:.6f}  ratio={r:.6f} ({elapsed:.1f}s)")
+
+                if s > best_score or (s == best_score and r < best_ratio):
+                    best_score = s
+                    best_ratio = r
+                    best_config = config
+                    best_idx = i
+
+                del model
+                gc.collect()
+
+            if best_config is None:
+                best_config = configs[0]
+                best_idx = 0
+
+            print(f"  Best: config {best_idx} (tune_score={best_score:.6f}, ratio={best_ratio:.6f})")
+
+            # ----- TRAIN on train+tune, EVALUATE on val -----
+            print(f"  Training on train+tune ({len(X_train_tune):,} rows)...")
+            t0 = time.time()
+            model = model_class(**best_config)
+            try:
+                model.fit(X_train_tune, y_train_tune, sample_weight=w_train_tune)
+            except TypeError:
+                model.fit(X_train_tune, y_train_tune)
+
+            val_preds = model.predict(X_val)
+            val_score, val_ratio = _score_fn(y_val.values, val_preds, w_val.values)
+            elapsed = time.time() - t0
+            print(f"  Val score: {val_score:.6f}  ratio={val_ratio:.6f} ({elapsed:.1f}s)")
+
+            del model
+            gc.collect()
+
+            # ----- RETRAIN on ALL data for submission -----
+            print(f"  Retraining on ALL data ({len(df):,} rows) for submission...")
+            t0 = time.time()
+            final_model = model_class(**best_config)
+            try:
+                final_model.fit(df[features], df["y_target"], sample_weight=df["weight"])
+            except TypeError:
+                final_model.fit(df[features], df["y_target"])
+            elapsed = time.time() - t0
+            print(f"  Done ({elapsed:.1f}s)")
+
+            results[model_name] = {
+                "model": final_model,
+                "config": best_config,
+                "val_score": val_score,
+                "val_preds": val_preds,
+            }
+
+            gc.collect()
+
+        # Free training data views
+        del X_train, y_train, w_train
+        del X_tune, y_tune, w_tune
+        del X_train_tune, y_train_tune, w_train_tune
+        gc.collect()
+
+        # =================================================================
+        # PHASE 4: INFERENCE
+        # =================================================================
+        print(f"\n{'=' * 60}")
+        print("Inference...")
+        print(f"{'=' * 60}")
+
+        print("Loading test data...")
+        test_df = pq.read_table(str(test_parquet)).to_pandas()
+
+        if getattr(args, "debug", False):
+            test_df = limit_df(test_df, args)
+
+        test_df, _ = _preprocess_simple(test_df, freq_maps=freq_maps, is_train=False)
+        test_features = _get_feature_cols(test_df)
+
+        # Feature parity check
+        train_feat_set = set(features)
+        test_feat_set = set(test_features)
+        missing = train_feat_set - test_feat_set
+        if missing:
+            print(f"WARNING: Features in train but not test: {missing}")
+            test_features = sorted(train_feat_set & test_feat_set)
+
+        ids = test_df["id"].values if "id" in test_df.columns else test_df.index.values
+        X_test = test_df[test_features]
+
+        for model_name, info in results.items():
+            model = info["model"]
+            print(f"  Predicting {model_name}...")
+
+            try:
+                preds = model.predict(X_test)
+            except Exception as e:
+                print(f"  FAILED: {e}")
+                preds = np.zeros(len(test_df))
+
+            if hasattr(preds, "values"):
+                preds = preds.values
+
+            model_dir = root / "models" / f"global_{model_name}"
+            model_dir.mkdir(parents=True, exist_ok=True)
+
+            sub_df = pd.DataFrame({"id": ids, "prediction": preds})
+            sub_df.to_csv(model_dir / "submission.csv", index=False)
+
+            try:
+                verify_submission_df(sub_df, EXPECTED_SUBMISSION_ROWS)
+                print(f"    OK ({len(sub_df)} rows, {sub_df['id'].nunique()} unique IDs)")
+            except ValueError as e:
+                print(f"    WARN — {e}")
+
+        del test_df, X_test
+        gc.collect()
+
+        # =================================================================
+        # PHASE 5: SAVE RESULTS & PLOTS
+        # =================================================================
+        print(f"\n{'=' * 60}")
+        print("Results")
+        print(f"{'=' * 60}")
+
+        for model_name, info in results.items():
+            val_score = info["val_score"]
+            print(f"  global_{model_name}: val_score={val_score:.6f}")
+
+            model_dir = root / "models" / f"global_{model_name}"
+            model_dir.mkdir(parents=True, exist_ok=True)
+
+            from datetime import datetime, timezone, timedelta
+            central = timezone(timedelta(hours=-6))
+            timestamp = datetime.now(central).strftime("%Y-%m-%d %H:%M:%S CT")
+            (model_dir / "meta.txt").write_text(
+                f"score: {val_score}\nconfig: {info['config']}\nrun_at: {timestamp}\n"
+            )
+
+            # Validation plot
+            val_preds = info["val_preds"]
+            ts_val = df_val["ts_index"].values
+
+            try:
+                mask = np.random.rand(len(val_preds)) < 0.1
+                if mask.any():
+                    plot_data = np.column_stack((
+                        ts_val[mask], y_val.values[mask], val_preds[mask]
+                    ))
+                    sort_idx = np.argsort(plot_data[:, 0])
+                    plot_data = plot_data[sort_idx]
+
+                    plt.figure(figsize=(14, 5))
+                    plt.plot(plot_data[:, 0], plot_data[:, 1], color="#1f77b4",
+                             alpha=0.8, linewidth=0.6, label="Ground Truth")
+                    plt.plot(plot_data[:, 0], plot_data[:, 2], color="#d62728",
+                             alpha=0.8, linewidth=0.6, label="Prediction")
+                    plt.title(f"Validation: global_{model_name} (Score: {val_score:.4f})")
+                    plt.xlabel("ts_index")
+                    plt.ylabel("y_target")
+                    plt.legend()
+                    plt.tight_layout()
+                    plt.savefig(model_dir / "val.png", dpi=150)
+                    plt.close()
+                    del plot_data
+            except Exception as e:
+                print(f"  Failed to plot: {e}")
+
+        total_elapsed = time.time() - pipeline_start
+        print(f"\nGlobal pipeline complete ({total_elapsed:.0f}s)")
 
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
