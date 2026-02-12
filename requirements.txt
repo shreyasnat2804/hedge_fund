@@ -1,0 +1,15 @@
+numpy
+pandas
+pyarrow
+scikit-learn
+tqdm
+psutil
+matplotlib
+
+# Optional heavy deps (uncomment as needed)
+# xgboost
+# lightgbm
+# catboost
+# tabpfn
+# autogluon.timeseries
+# torch
