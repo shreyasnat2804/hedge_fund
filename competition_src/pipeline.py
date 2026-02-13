@@ -851,7 +851,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 # Ensemble validation scoring
                 if getattr(args, "ensemble", True) and len(requested) > 1:
                     code_preds = {}
-                    for model_name, (model, _) in code_models.items():
+                    for model_name, (model, _, _) in code_models.items():
                         try:
                             code_preds[model_name] = model.predict(X_val)
                         except Exception:
