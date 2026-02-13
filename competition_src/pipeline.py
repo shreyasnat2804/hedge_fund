@@ -669,13 +669,32 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         train_cutoff = int(3601 * 0.75)
         val_cutoff = int(3601 * VAL_TS_CUTOFF_FRAC)
 
+        # Dynamic ensemble name
+        ensemble_name = "Ensemble"
+        if len(requested) > 1:
+            # Sort to ensure consistent naming regardless of input order
+            sorted_models = sorted(requested)
+            # Create a name like Ensemble_ModelA_ModelB
+            ensemble_name = f"Ensemble_{'_'.join(sorted_models)}"
+            # Truncate if too long (filesystem limits)
+            if len(ensemble_name) > 200:
+                ensemble_name = ensemble_name[:200]
+
         print(f"Per-{group_label} pipeline: {len(groups)} groups")
         print(f"Models: {requested}")
+        if getattr(args, "ensemble", True) and len(requested) > 1:
+            print(f"Ensemble: {ensemble_name}")
+
         print(f"Splits: train < {train_cutoff} | tune {train_cutoff}-{val_cutoff} | val >= {val_cutoff}")
 
-        val_stats = {name: {"num": 0.0, "den": 0.0} for name in requested}
-        partial_submissions = {name: [] for name in requested}
-        val_plot_data = {name: [] for name in requested}
+        # Track models AND ensemble
+        track_models = list(requested)
+        if getattr(args, "ensemble", True) and len(requested) > 1:
+            track_models.append(ensemble_name)
+
+        val_stats = {name: {"num": 0.0, "den": 0.0} for name in track_models}
+        partial_submissions = {name: [] for name in track_models}
+        val_plot_data = {name: [] for name in track_models}
 
         pipeline_start = time.time()
 
@@ -860,10 +879,15 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     if len(code_preds) >= 2:
                         ens_pred = np.mean(list(code_preds.values()), axis=0)
                         diff_sq = (y_val - ens_pred) ** 2
-                        if "Ensemble" not in val_stats:
-                            val_stats["Ensemble"] = {"num": 0.0, "den": 0.0}
-                        val_stats["Ensemble"]["num"] += np.sum(w_val * diff_sq)
-                        val_stats["Ensemble"]["den"] += np.sum(w_val * (y_val ** 2))
+                        
+                        val_stats[ensemble_name]["num"] += np.sum(w_val * diff_sq)
+                        val_stats[ensemble_name]["den"] += np.sum(w_val * (y_val ** 2))
+
+                        mask = np.random.rand(len(ens_pred)) < 0.1
+                        if mask.any():
+                            val_plot_data[ensemble_name].append(
+                                np.column_stack((ts_val[mask], y_val[mask], ens_pred[mask]))
+                            )
 
             # ----- 5. PREDICT TEST (retrain on ALL code data) -----
 
@@ -953,15 +977,15 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 pred_cols = [c for c in merged.columns if c.startswith("pred_")]
                 merged["prediction"] = merged[pred_cols].mean(axis=1)
 
-                ensemble_dir = root / "models" / "Ensemble"
+                ensemble_dir = root / "models" / ensemble_name
                 ensemble_dir.mkdir(parents=True, exist_ok=True)
                 merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
 
                 try:
                     verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
-                    print(f"  Ensemble: OK ({len(merged)} rows)")
+                    print(f"  {ensemble_name}: OK ({len(merged)} rows)")
                 except ValueError as e:
-                    print(f"  Ensemble: WARN — {e}")
+                    print(f"  {ensemble_name}: WARN — {e}")
 
         for name in requested:
 
@@ -984,7 +1008,10 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             del merged
 
         print("\nScores:")
-        for name in requested:
+        for name in track_models:
+            if name not in val_stats:
+                continue
+            
             num = val_stats[name]["num"]
             den = val_stats[name]["den"]
             if den > 0:
