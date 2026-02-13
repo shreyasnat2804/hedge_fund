@@ -724,6 +724,16 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             y_tune = df_tune["y_target"].values if has_tune else None
             w_tune = df_tune["weight"].values if has_tune else None
 
+            # Time-weighted samples (upweight recent data)
+            if getattr(args, "time_weight", True):
+                min_ts = df_train["ts_index"].min()
+                max_ts = df_train["ts_index"].max()
+                diff = max_ts - min_ts
+                if diff > 0:
+                    time_factor = (df_train["ts_index"] - min_ts) / diff
+                    w_train = w_train * (1.0 + 2.0 * time_factor)
+
+
             # ----- 3. TUNE & TRAIN PER MODEL -----
             code_models = {}
 
@@ -759,13 +769,33 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                         del m
                         gc.collect()
 
+                # Regime shift detection: if tune score is 0, check volatility
+                regime_scale = None
+                if has_tune and best_tune_score == 0.0 and getattr(args, "regime_adjust", True):
+                    train_std = y_train.std()
+                    tune_std = y_tune.std()
+                    if train_std > 0 and tune_std > 0:
+                        regime_scale = float(tune_std / train_std)
+                        print(f"    Regime shift detected: train_std={train_std:.4f}, tune_std={tune_std:.4f}, scale={regime_scale:.4f}")
+
                 # Train on train+tune with best config
+
                 if has_tune:
                     X_tt = pd.concat([X_train, df_tune[features]], ignore_index=True)
                     y_tt = pd.concat([y_train, df_tune["y_target"]], ignore_index=True)
                     w_tt = pd.concat([w_train, df_tune["weight"]], ignore_index=True)
                 else:
                     X_tt, y_tt, w_tt = X_train, y_train, w_train
+
+                if getattr(args, "time_weight", True) and has_tune:
+                     ts_tt = pd.concat([df_train["ts_index"], df_tune["ts_index"]], ignore_index=True)
+                     min_ts = ts_tt.min()
+                     max_ts = ts_tt.max()
+                     diff = max_ts - min_ts
+                     if diff > 0:
+                         time_factor = (ts_tt - min_ts) / diff
+                         w_tt = w_tt * (1.0 + 2.0 * time_factor)
+
 
                 t0 = time.time()
                 model = model_class(**best_config)
@@ -775,7 +805,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     model.fit(X_tt, y_tt)
                 print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f})")
 
-                code_models[model_name] = (model, best_config)
+                code_models[model_name] = (model, best_config, regime_scale)
                 del X_tt, y_tt, w_tt
                 gc.collect()
 
@@ -786,7 +816,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 w_val = df_val["weight"].values
                 ts_val = df_val["ts_index"].values
 
-                for model_name, (model, _) in code_models.items():
+                for model_name, (model, _, reg_scale) in code_models.items():
                     try:
                         preds = model.predict(X_val)
                     except Exception:
@@ -794,6 +824,10 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
                     if hasattr(preds, "values"):
                         preds = preds.values
+
+                    if reg_scale is not None and reg_scale < 0.8:
+                        preds = preds * reg_scale
+
 
                     diff_sq = (y_val - preds) ** 2
                     val_stats[model_name]["num"] += np.sum(w_val * diff_sq)
@@ -813,15 +847,50 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                             np.column_stack((ts_val[mask], y_val[mask], preds[mask]))
                         )
 
+
+                # Ensemble validation scoring
+                if getattr(args, "ensemble", True) and len(requested) > 1:
+                    code_preds = {}
+                    for model_name, (model, _) in code_models.items():
+                        try:
+                            code_preds[model_name] = model.predict(X_val)
+                        except Exception:
+                            code_preds[model_name] = np.zeros(len(df_val))
+
+                    if len(code_preds) >= 2:
+                        ens_pred = np.mean(list(code_preds.values()), axis=0)
+                        diff_sq = (y_val - ens_pred) ** 2
+                        if "Ensemble" not in val_stats:
+                            val_stats["Ensemble"] = {"num": 0.0, "den": 0.0}
+                        val_stats["Ensemble"]["num"] += np.sum(w_val * diff_sq)
+                        val_stats["Ensemble"]["den"] += np.sum(w_val * (y_val ** 2))
+
             # ----- 5. PREDICT TEST (retrain on ALL code data) -----
-            for model_name, (_, best_config) in code_models.items():
+
+            for model_name, (_, best_config, reg_scale) in code_models.items():
                 model_class = _get_model_class(model_name)
                 final_model = model_class(**best_config)
+
+                
+                # Time-weighted samples for final retrain
+                if getattr(args, "time_weight", True):
+                    min_ts = df_all["ts_index"].min()
+                    max_ts = df_all["ts_index"].max()
+                    diff = max_ts - min_ts
+                    if diff > 0:
+                        time_factor = (df_all["ts_index"] - min_ts) / diff
+                        w_all = df_all["weight"] * (1.0 + 2.0 * time_factor)
+                    else:
+                        w_all = df_all["weight"]
+                else:
+                    w_all = df_all["weight"]
+
                 try:
                     final_model.fit(
                         df_all[features], df_all["y_target"],
-                        sample_weight=df_all["weight"],
+                        sample_weight=w_all,
                     )
+
                 except TypeError:
                     final_model.fit(df_all[features], df_all["y_target"])
 
@@ -841,9 +910,13 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     if hasattr(preds, "values"):
                         preds = preds.values
 
+                    if reg_scale is not None and reg_scale < 0.8:
+                         preds = preds * reg_scale
+
                     partial_submissions[model_name].append(
                         pd.DataFrame({"id": ids, "prediction": preds})
                     )
+
 
                 del final_model, df_test
                 gc.collect()
@@ -863,7 +936,35 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         print("Merging submissions and saving results...")
         print(f"{'='*60}")
 
+        if getattr(args, "ensemble", True) and len(requested) > 1:
+            print("\nBuilding ensemble (simple average)...")
+            ensemble_parts = []
+            for name in requested:
+                if partial_submissions[name]:
+                    sub = pd.concat(partial_submissions[name], ignore_index=True)
+                    sub = sub.rename(columns={"prediction": f"pred_{name}"})
+                    ensemble_parts.append(sub)
+
+            if len(ensemble_parts) >= 2:
+                merged = ensemble_parts[0]
+                for part in ensemble_parts[1:]:
+                    merged = merged.merge(part, on="id", how="outer")
+
+                pred_cols = [c for c in merged.columns if c.startswith("pred_")]
+                merged["prediction"] = merged[pred_cols].mean(axis=1)
+
+                ensemble_dir = root / "models" / "Ensemble"
+                ensemble_dir.mkdir(parents=True, exist_ok=True)
+                merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
+
+                try:
+                    verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
+                    print(f"  Ensemble: OK ({len(merged)} rows)")
+                except ValueError as e:
+                    print(f"  Ensemble: WARN — {e}")
+
         for name in requested:
+
             if not partial_submissions[name]:
                 print(f"  {name}: no predictions")
                 continue
