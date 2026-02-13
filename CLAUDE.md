@@ -30,30 +30,76 @@ lib.run_pipeline(args)
 
 Key CLI-style args: `--debug` (tiny slice, 20 codes / 200k rows), `--models` (comma-separated), `--rows-per-chunk`, `--chunks-per-run` (stop early).
 
+## File Tree
+
+```
+hedge/
+├── driver.ipynb              # Primary entrypoint (Google Colab)
+├── local.ipynb               # Local testing notebook (debug=True, max_codes=3)
+├── competition_lib.py        # Re-export layer: flat namespace for notebooks
+├── main.py                   # Re-exports key symbols from competition_lib
+├── requirements.txt          # Core + optional deps
+├── CLAUDE.md
+├── PLAN.md                   # Current implementation plan
+├── train.parquet             # ~776MB training data
+├── test.parquet              # ~146MB test data
+├── data/                     # Local debug sandbox (gitignored)
+│   ├── train.parquet
+│   ├── test.parquet
+│   ├── models/
+│   └── logs/
+├── competition_src/
+│   ├── __init__.py           # Package exports
+│   ├── config.py             # Model lists, constants (EXPECTED_SUBMISSION_ROWS, VAL_TS_CUTOFF_FRAC, etc.)
+│   ├── utils.py              # TeeStream, setup_output(), print_ram_usage()
+│   ├── features.py           # preprocess_data(), load_code_data(), encode_categoricals(), limit_df()
+│   ├── metrics.py            # weighted_rmse_score(), verify_submission_df()
+│   ├── validation.py         # FeatureValidator (NaN/Inf scan, leakage detection)
+│   ├── models.py             # build_models(), select_models(), build_voting_regressor()
+│   └── pipeline.py           # run_pipeline(), run_pipeline_per_code(), run_pipeline_global()
+├── models/                   # Output artifacts (Colab)
+│   └── <ModelName>/
+│       ├── meta.txt          # score + timestamp
+│       ├── val.png           # validation scatter plot
+│       └── submission.csv    # test predictions
+└── logs/
+    └── log.txt
+```
+
 ## Architecture
+
+### Three pipeline modes (`pipeline.py`)
+
+1. **`run_pipeline()`** — Legacy streaming pipeline. Streams train.parquet in chunks, SGD models via partial_fit, tree models on sliding window reservoir. Used by old driver configs.
+
+2. **`run_pipeline_per_code()`** — Per-code pipeline (current best: 18% leaderboard). Trains independent models per code (23 groups). For each code: load all data → 3-way temporal split (train < 2700, tune 2700-3060, val >= 3060) → HP tune on tune set → retrain on train+tune → score on val → retrain on ALL → predict test. Key functions: `_preprocess_simple()`, `_get_model_class()`, `_TUNE_CONFIGS` dict (5 configs per model), `_score_fn()`.
+
+3. **`run_pipeline_global()`** — Global pipeline with HP tuning. Same 3-way split but trains one model on all codes together. Processes one model at a time to manage memory.
 
 ### Module layout (`competition_src/`)
 
-- **config.py** — `LITE_MODELS` (sklearn-based) and `HEAVY_MODELS` (XGBoost/LightGBM/CatBoost/ARIMA/Chronos) lists; `EXPECTED_SUBMISSION_ROWS` constant.
-- **utils.py** — `TeeStream` for dual stdout/log-file output, `parse_args()`, `print_ram_usage()`.
-- **features.py** — `preprocess_data()`: StandardScaler fitting, feature interpolation per `code`, lag features (`y_lag_1/2/3`), rolling stats (`rolling_mean_7`, `rolling_std_7`), drops `feature_ce`/`feature_cf`. Uses a `context_buffer` (last 15 rows per code) to maintain continuity across streaming chunks. `limit_df()` for debug subsetting.
-- **metrics.py** — `weighted_rmse_score()`, `verify_submission_df()`, `WeightedMSELoss` (torch, with CPU fallback stub).
-- **validation.py** — `FeatureValidator`: NaN/Inf scan, lag consistency checks, temporal leakage detection, feature correlation checks, inference stress testing.
-- **models.py** — `build_models()` instantiates all regressors; `select_models()` filters by `--models` arg (defaults to `LITE_MODELS`). Custom wrappers: `TabPFNRegressor` (subsamples 5k most-recent rows), `ChronosRegressor` (Autogluon TimeSeriesPredictor with per-code history buffer). Optional imports with graceful fallbacks for xgboost, lightgbm, catboost, tabpfn, autogluon.
-- **pipeline.py** — `run_pipeline()` orchestrates everything in 5 phases:
-  1. **Initialize** — build and select models
-  2. **Incremental Training** — stream `train.parquet` in chunks; incremental fit for XGBoost/LightGBM/CatBoost/SGDRegressor, Chronos history updates; 80/20 temporal split per code per chunk for validation
-  3. **Static Training** — fit remaining models (LinearRegression, Ridge, etc.) on the last row group only
-  4. **Results** — compute cumulative weighted RMSE scores, save `meta.txt` and `val.png` per model under `models/<ModelName>/`
-  5. **Inference** — stream `test.parquet`, write `submission.csv` per model
+- **config.py** — `LITE_MODELS`, `HEAVY_MODELS`, `SGD_MODELS`, `TREE_MODELS` lists; `EXPECTED_SUBMISSION_ROWS=1447107`; `VAL_TS_CUTOFF_FRAC=0.85`; `RESERVOIR_SIZE=500000`; `CONTEXT_BUFFER_ROWS=15`; `SERIES_KEY=["code","sub_code","horizon"]`.
+- **utils.py** — `TeeStream` for dual stdout/log-file output, `setup_output()`, `print_ram_usage()`.
+- **features.py** — `preprocess_data()`: Welford's incremental z-score scaling, forward-only interpolation per series group, drops `feature_ce`/`feature_cf`, frequency-encodes categoricals. No lag features (removed — they derived from y_target, causing train/test mismatch). `load_code_data()`: PyArrow filtered read for per-code pipeline. `limit_df()`: debug subsetting.
+- **metrics.py** — `weighted_rmse_score()`, `verify_submission_df()`, `WeightedMSELoss` (torch).
+- **validation.py** — `FeatureValidator`: NaN/Inf scan, temporal leakage detection, feature correlation checks.
+- **models.py** — `build_models()` instantiates regressors (Ridge-SGD, HistGradientBoosting, XGBoost, LightGBM, CatBoost with optional imports). `select_models()` filters by `--models` arg. `build_voting_regressor()` for ensemble.
 
 ### Backward compatibility layer
 
-`competition_lib.py` re-exports everything from `competition_src` as a flat namespace. `main.py` re-exports key symbols from `competition_lib`. Notebooks should `import competition_lib as lib`.
+`competition_lib.py` re-exports everything from `competition_src` as a flat namespace. Notebooks should `import competition_lib as lib`.
 
-### Data flow
+### Data flow (per-code pipeline)
 
-Training data is streamed via PyArrow `iter_batches` to control memory. Each chunk flows through: `limit_df` → `preprocess_data` (with scaler and context_buffer carried forward) → train/val split → model fitting. The `context_buffer` (15 trailing rows per code) bridges chunks for correct lag/rolling features. Time-weighted sample weights (`1 + 2*(normalized_ts)`) upweight recent observations.
+For each of 23 codes: `load_code_data()` (PyArrow filtered read) → `_preprocess_simple()` (downcast float64→float32, drop ce/cf, freq encode, fillna, clip) → temporal split → HP tune on tune set (5 configs) → train best config on train+tune → validate → retrain on ALL code data → predict test. Score: `sqrt(max(0, 1 - sum(w*(y-pred)²)/sum(w*y²)))`.
+
+### Key data facts
+
+- 23 codes, 4 horizons (1, 3, 10, 25), ~5.3M total train rows
+- ts_index range: 1-3601 (train), 3602-4376 (test)
+- Temporal splits: train < 2700 (75%), tune 2700-3060 (10%), val >= 3060 (15%)
+- 84 feature columns after dropping feature_ce/cf
+- 4 encoded features: horizon_ord, sub_code_freq, sub_category_freq, code_freq
 
 ## Environment
 
