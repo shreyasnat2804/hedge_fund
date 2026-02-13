@@ -883,11 +883,36 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                         val_stats[ensemble_name]["num"] += np.sum(w_val * diff_sq)
                         val_stats[ensemble_name]["den"] += np.sum(w_val * (y_val ** 2))
 
+                        # Volatility Matching (Validation)
+                        if getattr(args, "volatility_match", False):
+                            vol_name = f"{ensemble_name}_VolMatch"
+                            if vol_name not in val_stats:
+                                val_stats[vol_name] = {"num": 0.0, "den": 0.0}
+                                track_models.append(vol_name)
+                                val_plot_data[vol_name] = []
+
+                            std_y = np.std(y_val)
+                            std_pred = np.std(ens_pred)
+                            
+                            if std_pred > 1e-8:
+                                scale = std_y / std_pred
+                                ens_pred_vol = ens_pred * scale
+                            else:
+                                ens_pred_vol = ens_pred
+
+                            diff_sq_vol = (y_val - ens_pred_vol) ** 2
+                            val_stats[vol_name]["num"] += np.sum(w_val * diff_sq_vol)
+                            val_stats[vol_name]["den"] += np.sum(w_val * (y_val ** 2))
+
                         mask = np.random.rand(len(ens_pred)) < 0.1
                         if mask.any():
                             val_plot_data[ensemble_name].append(
                                 np.column_stack((ts_val[mask], y_val[mask], ens_pred[mask]))
                             )
+                            if getattr(args, "volatility_match", False):
+                                val_plot_data[vol_name].append(
+                                    np.column_stack((ts_val[mask], y_val[mask], ens_pred_vol[mask]))
+                                )
 
             # ----- 5. PREDICT TEST (retrain on ALL code data) -----
 
@@ -980,6 +1005,44 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 ensemble_dir = root / "models" / ensemble_name
                 ensemble_dir.mkdir(parents=True, exist_ok=True)
                 merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
+
+                if getattr(args, "volatility_match", False):
+                    # For test set, we don't have target std. Use TRAIN std dev approximation or heuristic?
+                    # Better: Calculate global std of the ENSEMBLE PREDICTIONS and scale to typical target std (~2.15 for z-score data)
+                    # Or simpler: Just re-scale the final prediction column to have std=1.0 if the target is z-scored
+                    
+                    # Assuming target is approx standard normal (std=1) after preprocessing?
+                    # Actually y_target is diff(log(adj_close)), usually small.
+                    # But if we did z-score scaling, it would be ~1.
+                    # In _preprocess_simple, we DO NOT z-score target.
+                    
+                    # So we should save the train/tune volatility from the run?
+                    # Since we can't easily get it here without passing it through, let's use the ratio from validation stats?
+                    # No, that's per-group.
+                    
+                    # Heuristic: Rescale to match the std of the predictions from the contributing models?
+                    # Or better: Just use the same heuristic as validation: match the target Volatility if we knew it.
+                    
+                    # Let's use a robust approach: Scale the ENSEMBLE prediction to match the average std dev 
+                    # of the component model predictions.
+                    # Rationale: Averaging reduces variance. We want to restore the variance to that of a single model.
+                    
+                    pred_cols = [c for c in merged.columns if c.startswith("pred_")]
+                    avg_component_std = merged[pred_cols].std().mean()
+                    ensemble_std = merged["prediction"].std()
+                    
+                    if ensemble_std > 1e-9:
+                        scale_factor = avg_component_std / ensemble_std
+                        merged["prediction_vol"] = merged["prediction"] * scale_factor
+                    else:
+                        merged["prediction_vol"] = merged["prediction"]
+
+                    vol_sub_path = ensemble_dir / "submission_vol_matched.csv"
+                    merged[["id", "prediction_vol"]].rename(columns={"prediction_vol": "prediction"}).to_csv(vol_sub_path, index=False)
+                    print(f"  {ensemble_name} (VolMatched): OK (scale={scale_factor:.4f})")
+                    
+                    # Clean up temporary column
+                    merged.drop(columns=["prediction_vol"], inplace=True)
 
                 try:
                     verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
