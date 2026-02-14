@@ -21,6 +21,7 @@ from .config import (
 )
 from .features import load_code_data, get_unique_codes, get_unique_code_horizons
 from .metrics import verify_submission_df
+from .postprocess import apply_volatility_matching, match_ensemble_volatility
 
 
 def _unscale_features(df: pd.DataFrame, scaler_state: Optional[Dict]) -> pd.DataFrame:
@@ -694,6 +695,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
         val_stats = {name: {"num": 0.0, "den": 0.0} for name in track_models}
         partial_submissions = {name: [] for name in track_models}
+        partial_validation = {name: [] for name in track_models}
         val_plot_data = {name: [] for name in track_models}
 
         pipeline_start = time.time()
@@ -705,6 +707,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             group_start = time.time()
             group_tag = f"{code}_h{horizon}" if horizon is not None else code
             print(f"\n--- [{group_idx+1}/{len(groups)}] {group_tag} ---")
+
 
             # ----- 1. LOAD & PREPROCESS -----
             df_all = load_code_data(train_parquet, code, horizon=horizon)
@@ -860,11 +863,18 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                         f"score: {code_score:.6f}\n"
                     )
 
+
                     mask = np.random.rand(len(preds)) < 0.1
                     if mask.any():
                         val_plot_data[model_name].append(
                             np.column_stack((ts_val[mask], y_val[mask], preds[mask]))
                         )
+
+                    # Collect validation results for saving
+                    val_res_df = df_val[["id", "ts_index", "y_target"]].copy()
+                    val_res_df["prediction"] = preds
+                    partial_validation[model_name].append(val_res_df)
+
 
 
                 # Ensemble validation scoring
@@ -891,14 +901,9 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                                 track_models.append(vol_name)
                                 val_plot_data[vol_name] = []
 
+                            # Apply volatility matching using helper
                             std_y = np.std(y_val)
-                            std_pred = np.std(ens_pred)
-                            
-                            if std_pred > 1e-8:
-                                scale = std_y / std_pred
-                                ens_pred_vol = ens_pred * scale
-                            else:
-                                ens_pred_vol = ens_pred
+                            ens_pred_vol = apply_volatility_matching(ens_pred, target_std=std_y)
 
                             diff_sq_vol = (y_val - ens_pred_vol) ** 2
                             val_stats[vol_name]["num"] += np.sum(w_val * diff_sq_vol)
@@ -913,6 +918,17 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                                 val_plot_data[vol_name].append(
                                     np.column_stack((ts_val[mask], y_val[mask], ens_pred_vol[mask]))
                                 )
+
+                        # Collect ensemble validation results for saving
+                        ens_val_df = df_val[["id", "ts_index", "y_target"]].copy()
+                        ens_val_df["prediction"] = ens_pred
+                        partial_validation[ensemble_name].append(ens_val_df)
+
+                        if getattr(args, "volatility_match", False):
+                            vol_val_df = df_val[["id", "ts_index", "y_target"]].copy()
+                            vol_val_df["prediction"] = ens_pred_vol
+                            partial_validation[vol_name].append(vol_val_df)
+
 
             # ----- 5. PREDICT TEST (retrain on ALL code data) -----
 
@@ -1007,42 +1023,32 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
 
                 if getattr(args, "volatility_match", False):
-                    # For test set, we don't have target std. Use TRAIN std dev approximation or heuristic?
-                    # Better: Calculate global std of the ENSEMBLE PREDICTIONS and scale to typical target std (~2.15 for z-score data)
+                    # Use helper function for ensemble volatility matching
+                    # Calculate global std of the ENSEMBLE PREDICTIONS and scale to typical target std (~2.15 for z-score data)
                     # Or simpler: Just re-scale the final prediction column to have std=1.0 if the target is z-scored
                     
-                    # Assuming target is approx standard normal (std=1) after preprocessing?
-                    # Actually y_target is diff(log(adj_close)), usually small.
-                    # But if we did z-score scaling, it would be ~1.
-                    # In _preprocess_simple, we DO NOT z-score target.
+                    # We create a temporary DataFrame to use the helper function logic easily or just pass arrays
+                    # Since we only have the merged DataFrame here, let's just calculate component stds manually 
+                    # or replicate the helper logic inline for efficiency, OR import the helper.
                     
-                    # So we should save the train/tune volatility from the run?
-                    # Since we can't easily get it here without passing it through, let's use the ratio from validation stats?
-                    # No, that's per-group.
-                    
-                    # Heuristic: Rescale to match the std of the predictions from the contributing models?
-                    # Or better: Just use the same heuristic as validation: match the target Volatility if we knew it.
-                    
-                    # Let's use a robust approach: Scale the ENSEMBLE prediction to match the average std dev 
-                    # of the component model predictions.
-                    # Rationale: Averaging reduces variance. We want to restore the variance to that of a single model.
-                    
-                    pred_cols = [c for c in merged.columns if c.startswith("pred_")]
-                    avg_component_std = merged[pred_cols].std().mean()
-                    ensemble_std = merged["prediction"].std()
-                    
-                    if ensemble_std > 1e-9:
-                        scale_factor = avg_component_std / ensemble_std
-                        merged["prediction_vol"] = merged["prediction"] * scale_factor
-                    else:
-                        merged["prediction_vol"] = merged["prediction"]
-
-                    vol_sub_path = ensemble_dir / "submission_vol_matched.csv"
-                    merged[["id", "prediction_vol"]].rename(columns={"prediction_vol": "prediction"}).to_csv(vol_sub_path, index=False)
-                    print(f"  {ensemble_name} (VolMatched): OK (scale={scale_factor:.4f})")
-                    
-                    # Clean up temporary column
-                    merged.drop(columns=["prediction_vol"], inplace=True)
+                    try:
+                        matched_preds = match_ensemble_volatility(
+                            merged, 
+                            component_cols=pred_cols, 
+                            ensemble_col="prediction"
+                        )
+                        merged["prediction_vol"] = matched_preds
+                        
+                        vol_sub_path = ensemble_dir / "submission_vol_matched.csv"
+                        merged[["id", "prediction_vol"]].rename(columns={"prediction_vol": "prediction"}).to_csv(vol_sub_path, index=False)
+                        
+                        scale_factor = matched_preds.std() / merged["prediction"].std() if merged["prediction"].std() > 1e-9 else 1.0
+                        print(f"  {ensemble_name} (VolMatched): OK (scale={scale_factor:.4f})")
+                        
+                        merged.drop(columns=["prediction_vol"], inplace=True)
+                        
+                    except Exception as e:
+                         print(f"  {ensemble_name} (VolMatched): FAILED — {e}")
 
                 try:
                     verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
@@ -1091,6 +1097,12 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             (model_dir / "meta.txt").write_text(
                 f"score: {final_score}\nrun_at: {timestamp}\n"
             )
+
+            if partial_validation[name]:
+                val_merged = pd.concat(partial_validation[name], ignore_index=True)
+                val_merged.to_csv(model_dir / "validation.csv", index=False)
+                del val_merged
+
 
             if val_plot_data[name]:
                 try:
@@ -1497,6 +1509,7 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
         total_elapsed = time.time() - pipeline_start
         print(f"\nGlobal pipeline complete ({total_elapsed:.0f}s)")
 
+
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
     except Exception as e:
@@ -1510,3 +1523,177 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
             sys.stderr = original_stderr
         if log_handle:
             log_handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Post-processing (Volatility Matching)
+# ---------------------------------------------------------------------------
+
+def run_postprocessing(args: argparse.Namespace) -> None:
+    """
+    Run post-processing (volatility matching) on existing submission files.
+    
+    This function:
+    1. Scans the 'models/' directory for 'Ensemble*' folders.
+    2. Loads the 'submission.csv' from each ensemble folder.
+    3. Reconstructs the component model predictions by loading their submissions.
+    4. Applies volatility matching to the ensemble predictions.
+    5. Saves the result as 'submission_vol_matched.csv'.
+    """
+    from .postprocess import match_ensemble_volatility
+    
+    verbose = getattr(args, "verbose", True)
+    base_dir = getattr(args, "base_dir", None)
+    root = Path(base_dir) if base_dir else Path.cwd()
+    models_dir = root / "models"
+    
+    if not models_dir.exists():
+        print(f"Models directory not found: {models_dir}")
+        return
+
+    print(f"Scanning {models_dir} for ensembles...")
+    
+    # Find all ensemble directories
+    ensemble_dirs = [d for d in models_dir.iterdir() if d.is_dir() and d.name.startswith("Ensemble")]
+    
+    if not ensemble_dirs:
+        print("No ensemble directories found.")
+        return
+        
+    for ens_dir in ensemble_dirs:
+        print(f"\nProcessing {ens_dir.name}...")
+        
+        sub_path = ens_dir / "submission.csv"
+        if not sub_path.exists():
+            print(f"  Skipping: {sub_path} not found.")
+            continue
+            
+        # Load ensemble submission
+        ens_df = pd.read_csv(sub_path)
+        if "prediction" not in ens_df.columns:
+             print(f"  Skipping: 'prediction' column missing in {sub_path}")
+             continue
+
+        # rename to avoid collision 
+        ens_df = ens_df.rename(columns={"prediction": "ensemble_pred"})
+        
+        # Identify component models from directory name if possible
+        # Naming convention: Ensemble_ModelA_ModelB
+        parts = ens_dir.name.split("_")
+        if len(parts) < 2:
+            print(f"  Skipping: Cannot infer component models from {ens_dir.name}")
+            continue
+            
+        components = parts[1:]
+        component_cols = []
+        
+        valid_components = True
+        for comp_name in components:
+            comp_sub_path = models_dir / comp_name / "submission.csv"
+            if not comp_sub_path.exists():
+                # Try global_ prefix if standard not found
+                comp_sub_path = models_dir / f"global_{comp_name}" / "submission.csv"
+                
+            if not comp_sub_path.exists():
+                print(f"  Warning: Component submission not found for {comp_name}")
+                valid_components = False
+                break
+                
+            comp_df = pd.read_csv(comp_sub_path)
+            # Merge component prediction
+            ens_df = ens_df.merge(
+                comp_df[["id", "prediction"]].rename(columns={"prediction": f"pred_{comp_name}"}),
+                on="id", how="left"
+            )
+            component_cols.append(f"pred_{comp_name}")
+            
+        if not valid_components:
+            print("  Skipping due to missing component submissions.")
+            continue
+            
+        # Apply volatility matching
+        print(f"  Matching volatility against components: {components}")
+        try:
+            matched_preds = match_ensemble_volatility(
+                ens_df, 
+                component_cols, 
+                ensemble_col="ensemble_pred"
+            )
+            
+            # Save result
+            out_df = ens_df[["id"]].copy()
+            out_df["prediction"] = matched_preds
+            
+            out_path = ens_dir / "submission_vol_matched.csv"
+            out_df.to_csv(out_path, index=False)
+            print(f"  Saved: {out_path}")
+            
+            # log info
+            orig_std = ens_df["ensemble_pred"].std()
+            new_std = matched_preds.std()
+            print(f"  Stats: Original Std={orig_std:.4f} -> Matched Std={new_std:.4f} (Ratio: {new_std/orig_std:.4f})")
+
+        except Exception as e:
+            print(f"  Failed: {e}")
+
+        # --- Validation Plotting ---
+        val_path = ens_dir / "validation.csv"
+        if val_path.exists():
+             try:
+                print(f"  Plotting validation data: {val_path}")
+                val_df = pd.read_csv(val_path)
+                
+                # Check required columns
+                req_cols = ["ts_index", "y_target", "prediction"]
+                if not all(col in val_df.columns for col in req_cols):
+                    print(f"  Skipping plot: validation.csv missing columns {req_cols}")
+                    continue
+
+                # Apply SAME volatility matching to validation predictions
+                # We need component validation predictions to calc target_std
+                # BUT we might not have component validation CSVs saved.
+                # Heuristic: Use the SAME target_std ratio from the test set? 
+                # Or just recalculate from the available validation set?
+                
+                # Best approach: Use the validation set's own stats if possible.
+                # If we don't have components' validation preds, we can't avg their std.
+                # So let's use the ratio found in the test set.
+                
+                # 1. Calculate ratio from test set matching
+                test_ens_std = ens_df["ensemble_pred"].std()
+                test_matched_std = matched_preds.std()
+                ratio = test_matched_std / test_ens_std if test_ens_std > 1e-9 else 1.0
+                
+                # 2. Apply ratio to validation predictions
+                val_df["prediction_vol"] = val_df["prediction"] * ratio
+                
+                # 3. Plot
+                # Subsample if too large
+                if len(val_df) > 100000:
+                    val_df = val_df.sample(n=100000, random_state=42)
+                
+                val_df = val_df.sort_values("ts_index")
+                
+                plt.figure(figsize=(14, 5))
+                plt.plot(val_df["ts_index"], val_df["y_target"], color="#1f77b4",
+                         alpha=0.6, linewidth=0.6, label="Ground Truth")
+                plt.plot(val_df["ts_index"], val_df["prediction_vol"], color="#d62728",
+                         alpha=0.6, linewidth=0.6, label=f"Prediction (VolMatched, ratio={ratio:.4f})")
+                
+                score_orig = weighted_rmse_score(val_df["y_target"], val_df["prediction"], weights=None) # weights not saved?
+                # Approximation without weights if column missing
+                
+                plt.title(f"Validation (VolMatched): {ens_dir.name}")
+                plt.xlabel("ts_index")
+                plt.ylabel("y_target")
+                plt.legend()
+                plt.tight_layout()
+                
+                out_png = ens_dir / "val_vol_matched.png"
+                plt.savefig(out_png, dpi=150)
+                plt.close()
+                print(f"  Saved plot: {out_png}")
+                
+             except Exception as e:
+                print(f"  Plotting failed: {e}")
+
