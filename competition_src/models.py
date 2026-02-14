@@ -67,7 +67,7 @@ def build_models() -> Dict[str, Any]:
     if LGBMRegressor is not None:
         models["LightGBM"] = LGBMRegressor(
             n_estimators=300, num_leaves=63, learning_rate=0.05,
-            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.01,
+            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.005,
             n_jobs=-1, random_state=42, verbose=-1,
         )
 
