@@ -60,21 +60,21 @@ def build_models() -> Dict[str, Any]:
     if XGBRegressor is not None:
         models["XGBoost"] = XGBRegressor(
             n_estimators=300, max_depth=7, learning_rate=0.05,
-            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1,
+            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.0,
             n_jobs=-1, random_state=42, verbosity=0,
         )
 
     if LGBMRegressor is not None:
         models["LightGBM"] = LGBMRegressor(
             n_estimators=300, num_leaves=63, learning_rate=0.05,
-            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1,
+            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.0,
             n_jobs=-1, random_state=42, verbose=-1,
         )
 
     if CatBoostRegressor is not None:
         models["CatBoost"] = CatBoostRegressor(
             iterations=300, depth=7, learning_rate=0.05,
-            subsample=0.8, reg_lambda=1.0,
+            subsample=0.8, reg_lambda=0.5,
             verbose=0, random_state=42,
         )
 

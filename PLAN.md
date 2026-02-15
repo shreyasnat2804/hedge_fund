@@ -1,196 +1,138 @@
-# Performance Improvements: Ensemble, Time Weights, Regime Handling
+# Feature Engineering, Model Pruning, Stacking Upgrade
 
 ## Context
 
-Current best: LightGBM per-code scores 0.11 val / 18% leaderboard. Three improvements identified:
-1. **Ensemble** LightGBM + XGBoost + CatBoost (different inductive biases, errors partially decorrelated)
-2. **Time-weighted samples** missing from `run_pipeline_per_code` (streaming pipeline has them, per-code doesn't)
-3. **4 codes score 0.0000** (660DZME0, EP12UF2K, MRV5UON2, W4S29LF4) due to regime shift — tune period has 1.5-2.7x lower volatility than train, so model predictions are worse than predicting zero
+Current best ensemble score: 0.131 (7-model ensemble). ExtraTrees/RandomForest/Ridge all scored 0.000 individually. XGBoost jumped to 0.130, CatBoost 0.098, HGB 0.115, LightGBM 0.111. Three changes to improve further.
 
-All changes must be **flag-togglable** so they can be independently enabled/disabled.
+## STATUS: NOT YET IMPLEMENTED — implement all three changes below
+
+---
+
+## Change 1: Feature Engineering in `_preprocess_simple()`
+
+**File:** `competition_src/pipeline.py`
+**Location:** After the `fillna(0)` / `clip(-1e10, 1e10)` block, before `return df, freq_maps`
+
+Add row-level aggregate statistics across all 84 feature columns. These are per-row, require no temporal ordering, no target info, and work identically on train and test.
+
+**Insert this code:**
+```python
+    # --- Row-level aggregate features (leakage-free, order-independent) ---
+    feat_mat = df[feature_cols].values  # float32, already fillna/clipped
+    df["feature_row_mean"]  = feat_mat.mean(axis=1).astype(np.float32)
+    df["feature_row_std"]   = feat_mat.std(axis=1).astype(np.float32)
+    df["feature_row_min"]   = feat_mat.min(axis=1).astype(np.float32)
+    df["feature_row_max"]   = feat_mat.max(axis=1).astype(np.float32)
+    df["feature_row_range"] = (feat_mat.max(axis=1) - feat_mat.min(axis=1)).astype(np.float32)
+```
+
+**Why `feature_` prefix:** `_get_feature_cols()` at line 88 grabs all `feature_*` columns automatically. No changes needed to that function.
+
+**Why after fillna/clip:** The `feature_cols` list is computed before these new columns exist, so no circularity.
+
+---
+
+## Change 2: Remove Zero-Score Models from `driver.ipynb`
+
+**File:** `driver.ipynb`, cell id `a5df1fe9`
+
+Change MODELS_TO_RUN back to 4 models:
+```python
+"MODELS_TO_RUN": [
+    "LightGBM",
+    "HistGradientBoosting",
+    "XGBoost",
+    "CatBoost",
+],
+```
+
+Do NOT delete `_TUNE_CONFIGS` or `_get_model_class()` entries for ExtraTrees/RF/Ridge — they're harmless when not requested.
+
+---
+
+## Change 3: Upgrade Stacking Meta-Learner
+
+**File:** `competition_src/pipeline.py`
+
+### 3a: Replace Ridge stacker with GradientBoosting (training block, ~line 1047)
+
+Replace the stacking training block with:
+```python
+stacking_model = None
+if getattr(args, "stacking", False) and stacking_val_data:
+    from sklearn.ensemble import GradientBoostingRegressor as _StackGB
+    print("\nTraining stacking meta-learner (GradientBoosting)...")
+    X_stack_all = np.vstack([x for x, _, _ in stacking_val_data])
+    y_stack_all = np.concatenate([y for _, y, _ in stacking_val_data])
+    w_stack_all = np.concatenate([w for _, _, w in stacking_val_data])
+
+    # Augment with prediction dispersion metadata
+    stack_mean = X_stack_all.mean(axis=1, keepdims=True)
+    stack_std  = X_stack_all.std(axis=1, keepdims=True)
+    stack_rng  = X_stack_all.max(axis=1, keepdims=True) - X_stack_all.min(axis=1, keepdims=True)
+    X_stack_aug = np.hstack([X_stack_all, stack_mean, stack_std, stack_rng])
+
+    stacking_model = _StackGB(
+        n_estimators=50, max_depth=2, learning_rate=0.05,
+        min_samples_leaf=50, subsample=0.8, random_state=42,
+    )
+    stacking_model.fit(X_stack_aug, y_stack_all, sample_weight=w_stack_all)
+
+    stack_pred = stacking_model.predict(X_stack_aug)
+    stack_score, _ = _score_fn(y_stack_all, stack_pred, w_stack_all)
+    ordered_names = sorted(requested)
+    meta_names = ordered_names + ["mean", "std", "range"]
+    print(f"  Stacking val score (GB): {stack_score:.6f}")
+    print(f"  Feature importances: {dict(zip(meta_names, stacking_model.feature_importances_))}")
+    del X_stack_all, y_stack_all, w_stack_all
+    gc.collect()
+```
+
+### 3b: Update test-time stacking prediction (~line 1089)
+
+Replace the test-time stacking block with:
+```python
+if stacking_model is not None:
+    ordered_names = sorted(requested)
+    ordered_cols = [f"pred_{n}" for n in ordered_names]
+    X_test_stack = merged[ordered_cols].values
+    # Same augmentation as training
+    test_mean = X_test_stack.mean(axis=1, keepdims=True)
+    test_std  = X_test_stack.std(axis=1, keepdims=True)
+    test_rng  = X_test_stack.max(axis=1, keepdims=True) - X_test_stack.min(axis=1, keepdims=True)
+    X_test_stack_aug = np.hstack([X_test_stack, test_mean, test_std, test_rng])
+    merged["prediction"] = stacking_model.predict(X_test_stack_aug)
+```
+
+### Why GradientBoosting over Ridge:
+- `max_depth=2` captures pairwise interactions (e.g., "trust LightGBM more when model disagreement is high")
+- `n_estimators=50, learning_rate=0.05, min_samples_leaf=50` is heavily regularized
+- Prediction dispersion features (mean/std/range) let the stacker modulate confidence based on model agreement
+- sklearn built-in, no new dependencies
+
+---
 
 ## Files to modify
+- `competition_src/pipeline.py` — `_preprocess_simple()`, stacking training block, stacking test block
+- `driver.ipynb` — `CONFIG["MODELS_TO_RUN"]`
 
-- `competition_src/pipeline.py` — time weights, ensemble logic, regime handling
-- `driver.ipynb` — config flags
-- `local.ipynb` — config flags (debug defaults)
-- `CLAUDE.md` — add codebase structure section
-
----
-
-## Changes
-
-### 1. Add time-weighted samples to `run_pipeline_per_code` (~line 718-720)
-
-Currently `w_train = df_train["weight"]` uses raw competition weights. The streaming pipeline multiplies by `1 + 2*time_factor` to upweight recent data. Add the same to per-code.
-
-In `run_pipeline_per_code`, after building `w_train` (~line 720), add:
-
-```python
-# Time-weighted samples (upweight recent data)
-if getattr(args, "time_weight", True):
-    min_ts = df_train["ts_index"].min()
-    max_ts = df_train["ts_index"].max()
-    diff = max_ts - min_ts
-    if diff > 0:
-        time_factor = (df_train["ts_index"] - min_ts) / diff
-        w_train = w_train * (1.0 + 2.0 * time_factor)
+## Smoke test
+```bash
+python3 -c "
+from argparse import Namespace
+import competition_lib as lib
+args = Namespace(debug=True, max_codes=2, max_rows=None,
+                 models='HistGradientBoosting,LightGBM', verbose=False,
+                 base_dir='data', log_file='logs/log.txt',
+                 grouping='code', time_weight=True, ensemble=True,
+                 regime_adjust=False, volatility_match=False,
+                 stacking=True, softmax_temp=0.0)
+lib.run_pipeline_per_code(args)
+print('SMOKE TEST PASSED')
+"
 ```
 
-Same for `w_tt` (train+tune combined, ~line 766):
-```python
-if getattr(args, "time_weight", True):
-    ts_tt = pd.concat([df_train["ts_index"], df_tune["ts_index"]], ignore_index=True)
-    min_ts = ts_tt.min(); max_ts = ts_tt.max(); diff = max_ts - min_ts
-    if diff > 0:
-        time_factor = (ts_tt - min_ts) / diff
-        w_tt = w_tt * (1.0 + 2.0 * time_factor)
-```
+Verify: feature count increases from 88 to 93, stacking prints "GradientBoosting", no crashes.
 
-And for the final retrain on ALL data (~line 821):
-```python
-if getattr(args, "time_weight", True):
-    min_ts = df_all["ts_index"].min(); max_ts = df_all["ts_index"].max()
-    diff = max_ts - min_ts
-    if diff > 0:
-        time_factor = (df_all["ts_index"] - min_ts) / diff
-        w_all = df_all["weight"] * (1.0 + 2.0 * time_factor)
-    else:
-        w_all = df_all["weight"]
-else:
-    w_all = df_all["weight"]
-```
-
-**Flag:** `args.time_weight` (default True). Set False to disable.
-
----
-
-### 2. Ensemble: run multiple models per-code and average predictions
-
-Currently per-code runs each requested model independently and writes separate submission.csv files. Add a post-processing step that averages predictions from all models into an ensemble submission.
-
-#### 2a. Ensemble validation scoring (inside per-code val loop, ~line 789)
-
-After scoring individual models, accumulate ensemble predictions:
-
-```python
-if getattr(args, "ensemble", True) and len(requested) > 1:
-    code_preds = {}
-    for model_name, (model, _) in code_models.items():
-        try:
-            code_preds[model_name] = model.predict(X_val)
-        except Exception:
-            code_preds[model_name] = np.zeros(len(df_val))
-
-    if len(code_preds) >= 2:
-        ens_pred = np.mean(list(code_preds.values()), axis=0)
-        diff_sq = (y_val - ens_pred) ** 2
-        if "Ensemble" not in val_stats:
-            val_stats["Ensemble"] = {"num": 0.0, "den": 0.0}
-        val_stats["Ensemble"]["num"] += np.sum(w_val * diff_sq)
-        val_stats["Ensemble"]["den"] += np.sum(w_val * (y_val ** 2))
-```
-
-#### 2b. Ensemble submission merging (after per-code loop, ~line 875)
-
-```python
-if getattr(args, "ensemble", True) and len(requested) > 1:
-    print("\nBuilding ensemble (simple average)...")
-    ensemble_parts = []
-    for name in requested:
-        if partial_submissions[name]:
-            sub = pd.concat(partial_submissions[name], ignore_index=True)
-            sub = sub.rename(columns={"prediction": f"pred_{name}"})
-            ensemble_parts.append(sub)
-
-    if len(ensemble_parts) >= 2:
-        merged = ensemble_parts[0]
-        for part in ensemble_parts[1:]:
-            merged = merged.merge(part, on="id", how="outer")
-
-        pred_cols = [c for c in merged.columns if c.startswith("pred_")]
-        merged["prediction"] = merged[pred_cols].mean(axis=1)
-
-        ensemble_dir = root / "models" / "Ensemble"
-        ensemble_dir.mkdir(parents=True, exist_ok=True)
-        merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
-
-        try:
-            verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
-            print(f"  Ensemble: OK ({len(merged)} rows)")
-        except ValueError as e:
-            print(f"  Ensemble: WARN — {e}")
-```
-
-**Flag:** `args.ensemble` (default True). Set False to disable. Requires `len(requested) > 1`.
-
----
-
-### 3. Handle zero-score codes (regime shift detection)
-
-The 4 zero-score codes fail because the tune period (ts 2700-3060) has much lower volatility than train. The model overpredicts variance → worse than predicting zero.
-
-**Approach:** After tuning, if best_tune_score == 0, compute `regime_scale = tune_std / train_std`. If < 0.8, scale predictions down by that factor. Only activates for codes where the model already fails completely.
-
-#### 3a. Detect regime shift (after tuning loop, ~line 760)
-
-```python
-regime_scale = None
-if has_tune and best_tune_score == 0.0 and getattr(args, "regime_adjust", True):
-    train_std = y_train.std()
-    tune_std = y_tune.std()
-    if train_std > 0 and tune_std > 0:
-        regime_scale = float(tune_std / train_std)
-        print(f"    Regime shift detected: train_std={train_std:.4f}, tune_std={tune_std:.4f}, scale={regime_scale:.4f}")
-```
-
-#### 3b. Apply scaling to predictions (val ~line 791, test ~line 837)
-
-```python
-preds = model.predict(X_val)
-if regime_scale is not None and regime_scale < 0.8:
-    preds = preds * regime_scale
-```
-
-**Flag:** `args.regime_adjust` (default True). Self-gating: only fires when tune_score == 0 AND regime_scale < 0.8.
-
----
-
-### 4. Update driver.ipynb config
-
-```python
-CONFIG = {
-    "DEBUG": False,
-    "MODELS_TO_RUN": [
-        "LightGBM",
-        "XGBoost",
-        "CatBoost",
-    ],
-    "GROUPING": "code",
-    "RESULTS_DIR": "models",
-}
-
-args = Namespace(
-    debug=CONFIG["DEBUG"],
-    max_codes=None,
-    max_rows=None,
-    models=",".join(CONFIG["MODELS_TO_RUN"]),
-    verbose=True,
-    base_dir=".",
-    log_file="logs/log.txt",
-    grouping=CONFIG["GROUPING"],
-    time_weight=True,      # upweight recent samples
-    ensemble=True,          # average predictions across models
-    regime_adjust=True,     # scale predictions for regime-shifted codes
-)
-```
-
----
-
-## Verification
-
-1. **Local smoke test** (`debug=True, max_codes=3`): all 3 models train, ensemble submission produced, no crashes
-2. **Check ensemble val score** is reported alongside individual model scores
-3. **Check time_weight** by comparing val scores with `time_weight=True` vs `False` on Colab
-4. **Check regime handling** by looking for "Regime shift detected" log lines for the 4 known codes
-5. **Toggle flags off** individually to verify each can be disabled without breaking the pipeline
+## Rollback
+If Colab score drops: revert stacking to Ridge (change 3) first, then remove row features (change 1). Changes are independent.
