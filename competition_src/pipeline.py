@@ -698,6 +698,11 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         partial_validation = {name: [] for name in track_models}
         val_plot_data = {name: [] for name in track_models}
 
+        # Per-model per-code validation scores for weighted ensembling
+        code_val_scores = {name: {} for name in requested}
+        # Stacking data: per-code val predictions and targets
+        stacking_val_data = []  # list of (X_stack, y, w) per code
+
         pipeline_start = time.time()
 
         # =================================================================
@@ -856,6 +861,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     val_stats[model_name]["den"] += np.sum(w_val * (y_val ** 2))
 
                     code_score, _ = _score_fn(y_val, preds, w_val)
+                    code_val_scores[model_name][group_tag] = max(code_score, 0.0)
 
                     group_dir = root / "models" / model_name / f"per_{group_label}"
                     group_dir.mkdir(parents=True, exist_ok=True)
@@ -871,11 +877,24 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                         )
 
                     # Collect validation results for saving
-                    val_res_df = df_val[["id", "ts_index", "y_target"]].copy()
+                    val_res_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
                     val_res_df["prediction"] = preds
                     partial_validation[model_name].append(val_res_df)
 
 
+
+                # Collect stacking data (val predictions from each model)
+                if getattr(args, "stacking", False) and len(code_models) >= 2:
+                    stack_cols = {}
+                    for model_name, (model, _, _) in code_models.items():
+                        try:
+                            stack_cols[model_name] = model.predict(X_val)
+                        except Exception:
+                            stack_cols[model_name] = np.zeros(len(df_val))
+                    if len(stack_cols) >= 2:
+                        ordered_names = sorted(stack_cols.keys())
+                        X_stack = np.column_stack([stack_cols[n] for n in ordered_names])
+                        stacking_val_data.append((X_stack, y_val.copy(), w_val.copy()))
 
                 # Ensemble validation scoring
                 if getattr(args, "ensemble", True) and len(requested) > 1:
@@ -887,7 +906,14 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                             code_preds[model_name] = np.zeros(len(df_val))
 
                     if len(code_preds) >= 2:
-                        ens_pred = np.mean(list(code_preds.values()), axis=0)
+                        # Weighted average using per-code validation scores
+                        weights = np.array([code_val_scores.get(mn, {}).get(group_tag, 0.0)
+                                            for mn in code_preds.keys()])
+                        if weights.sum() > 0:
+                            weights = weights / weights.sum()
+                        else:
+                            weights = np.ones(len(weights)) / len(weights)
+                        ens_pred = np.average(list(code_preds.values()), axis=0, weights=weights)
                         diff_sq = (y_val - ens_pred) ** 2
                         
                         val_stats[ensemble_name]["num"] += np.sum(w_val * diff_sq)
@@ -920,12 +946,12 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                                 )
 
                         # Collect ensemble validation results for saving
-                        ens_val_df = df_val[["id", "ts_index", "y_target"]].copy()
+                        ens_val_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
                         ens_val_df["prediction"] = ens_pred
                         partial_validation[ensemble_name].append(ens_val_df)
 
                         if getattr(args, "volatility_match", False):
-                            vol_val_df = df_val[["id", "ts_index", "y_target"]].copy()
+                            vol_val_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
                             vol_val_df["prediction"] = ens_pred_vol
                             partial_validation[vol_name].append(vol_val_df)
 
@@ -1001,8 +1027,38 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         print("Merging submissions and saving results...")
         print(f"{'='*60}")
 
+        # --- Stacking meta-learner ---
+        stacking_model = None
+        if getattr(args, "stacking", False) and stacking_val_data:
+            from sklearn.linear_model import Ridge as StackRidge
+            print("\nTraining stacking meta-learner (Ridge)...")
+            X_stack_all = np.vstack([x for x, _, _ in stacking_val_data])
+            y_stack_all = np.concatenate([y for _, y, _ in stacking_val_data])
+            w_stack_all = np.concatenate([w for _, _, w in stacking_val_data])
+            stacking_model = StackRidge(alpha=1.0)
+            stacking_model.fit(X_stack_all, y_stack_all, sample_weight=w_stack_all)
+            stack_pred = stacking_model.predict(X_stack_all)
+            stack_score, _ = _score_fn(y_stack_all, stack_pred, w_stack_all)
+            ordered_names = sorted(requested)
+            print(f"  Stacking val score: {stack_score:.6f}")
+            print(f"  Stacking weights: {dict(zip(ordered_names, stacking_model.coef_))}")
+            del X_stack_all, y_stack_all, w_stack_all
+            gc.collect()
+
         if getattr(args, "ensemble", True) and len(requested) > 1:
-            print("\nBuilding ensemble (simple average)...")
+            # Compute global model weights from validation scores
+            global_model_scores = {}
+            for name in requested:
+                scores = code_val_scores.get(name, {})
+                global_model_scores[name] = np.mean(list(scores.values())) if scores else 0.0
+            g_weights = np.array([max(global_model_scores.get(n, 0.0), 0.0) for n in requested])
+            if g_weights.sum() > 0:
+                g_weights = g_weights / g_weights.sum()
+            else:
+                g_weights = np.ones(len(g_weights)) / len(g_weights)
+            weight_str = ", ".join(f"{n}={w:.3f}" for n, w in zip(requested, g_weights))
+            print(f"\nBuilding ensemble (weighted avg: {weight_str})...")
+
             ensemble_parts = []
             for name in requested:
                 if partial_submissions[name]:
@@ -1016,7 +1072,18 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     merged = merged.merge(part, on="id", how="outer")
 
                 pred_cols = [c for c in merged.columns if c.startswith("pred_")]
-                merged["prediction"] = merged[pred_cols].mean(axis=1)
+
+                if stacking_model is not None:
+                    # Use stacking meta-learner for final predictions
+                    ordered_names = sorted(requested)
+                    ordered_cols = [f"pred_{n}" for n in ordered_names]
+                    X_test_stack = merged[ordered_cols].values
+                    merged["prediction"] = stacking_model.predict(X_test_stack)
+                    print(f"  Using stacking meta-learner for ensemble")
+                else:
+                    # Weighted average
+                    weight_map = {f"pred_{n}": w for n, w in zip(requested, g_weights)}
+                    merged["prediction"] = sum(merged[col] * weight_map[col] for col in pred_cols)
 
                 ensemble_dir = root / "models" / ensemble_name
                 ensemble_dir.mkdir(parents=True, exist_ok=True)
@@ -1640,6 +1707,21 @@ def run_postprocessing(args: argparse.Namespace) -> None:
                 if all(c in val_df.columns for c in ["ts_index", "y_target", "prediction"]):
                     val_df["prediction_vol"] = val_df["prediction"] * scale
 
+                    # Score original vs vol-matched
+                    if "weight" not in val_df.columns:
+                        # Load weights from train.parquet for backward compat
+                        train_path = root / "train.parquet"
+                        if train_path.exists():
+                            import pyarrow.parquet as pq
+                            train_w = pq.read_table(str(train_path), columns=["id", "weight"]).to_pandas()
+                            val_df = val_df.merge(train_w, on="id", how="left")
+                            val_df["weight"] = val_df["weight"].fillna(1.0)
+                            del train_w
+                    w = val_df["weight"].values
+                    orig_score, _ = _score_fn(val_df["y_target"].values, val_df["prediction"].values, w)
+                    vol_score, _ = _score_fn(val_df["y_target"].values, val_df["prediction_vol"].values, w)
+                    print(f"  Validation score: {orig_score:.6f} (original) -> {vol_score:.6f} (vol-matched)")
+
                     plot_df = val_df
                     if len(plot_df) > 100_000:
                         plot_df = plot_df.sample(n=100_000, random_state=42)
@@ -1653,7 +1735,7 @@ def run_postprocessing(args: argparse.Namespace) -> None:
                     plt.plot(plot_df["ts_index"], plot_df["prediction_vol"],
                              color="#d62728", alpha=0.6, linewidth=0.6,
                              label=f"Prediction (VolMatched, scale={scale:.4f})")
-                    plt.title(f"Validation (VolMatched): {ens_dir.name}")
+                    plt.title(f"Validation: {ens_dir.name} — Original: {orig_score:.4f} | VolMatched: {vol_score:.4f}")
                     plt.xlabel("ts_index")
                     plt.ylabel("y_target")
                     plt.legend()
