@@ -73,7 +73,7 @@ def build_models() -> Dict[str, Any]:
 
     if CatBoostRegressor is not None:
         models["CatBoost"] = CatBoostRegressor(
-            iterations=300, depth=7, learning_rate=0.0,
+            iterations=300, depth=7, learning_rate=0.05,
             subsample=0.8, reg_lambda=0.5,
             verbose=0, random_state=42,
         )

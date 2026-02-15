@@ -941,6 +941,7 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                                 val_stats[vol_name] = {"num": 0.0, "den": 0.0}
                                 track_models.append(vol_name)
                                 val_plot_data[vol_name] = []
+                                partial_validation[vol_name] = []
 
                             # Apply volatility matching using helper
                             std_y = np.std(y_val)
