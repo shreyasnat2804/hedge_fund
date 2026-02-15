@@ -1045,18 +1045,30 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         # --- Stacking meta-learner ---
         stacking_model = None
         if getattr(args, "stacking", False) and stacking_val_data:
-            from sklearn.linear_model import Ridge as StackRidge
-            print("\nTraining stacking meta-learner (Ridge)...")
+            from sklearn.ensemble import GradientBoostingRegressor as _StackGB
+            print("\nTraining stacking meta-learner (GradientBoosting)...")
             X_stack_all = np.vstack([x for x, _, _ in stacking_val_data])
             y_stack_all = np.concatenate([y for _, y, _ in stacking_val_data])
             w_stack_all = np.concatenate([w for _, _, w in stacking_val_data])
-            stacking_model = StackRidge(alpha=1.0)
-            stacking_model.fit(X_stack_all, y_stack_all, sample_weight=w_stack_all)
-            stack_pred = stacking_model.predict(X_stack_all)
+
+            # Augment with prediction dispersion metadata
+            stack_mean = X_stack_all.mean(axis=1, keepdims=True)
+            stack_std  = X_stack_all.std(axis=1, keepdims=True)
+            stack_rng  = X_stack_all.max(axis=1, keepdims=True) - X_stack_all.min(axis=1, keepdims=True)
+            X_stack_aug = np.hstack([X_stack_all, stack_mean, stack_std, stack_rng])
+
+            stacking_model = _StackGB(
+                n_estimators=50, max_depth=2, learning_rate=0.05,
+                min_samples_leaf=50, subsample=0.8, random_state=42,
+            )
+            stacking_model.fit(X_stack_aug, y_stack_all, sample_weight=w_stack_all)
+
+            stack_pred = stacking_model.predict(X_stack_aug)
             stack_score, _ = _score_fn(y_stack_all, stack_pred, w_stack_all)
             ordered_names = sorted(requested)
-            print(f"  Stacking val score: {stack_score:.6f}")
-            print(f"  Stacking weights: {dict(zip(ordered_names, stacking_model.coef_))}")
+            meta_names = ordered_names + ["mean", "std", "range"]
+            print(f"  Stacking val score (GB): {stack_score:.6f}")
+            print(f"  Feature importances: {dict(zip(meta_names, stacking_model.feature_importances_))}")
             del X_stack_all, y_stack_all, w_stack_all
             gc.collect()
 
@@ -1091,7 +1103,12 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     ordered_names = sorted(requested)
                     ordered_cols = [f"pred_{n}" for n in ordered_names]
                     X_test_stack = merged[ordered_cols].values
-                    merged["prediction"] = stacking_model.predict(X_test_stack)
+                    # Same augmentation as training
+                    test_mean = X_test_stack.mean(axis=1, keepdims=True)
+                    test_std  = X_test_stack.std(axis=1, keepdims=True)
+                    test_rng  = X_test_stack.max(axis=1, keepdims=True) - X_test_stack.min(axis=1, keepdims=True)
+                    X_test_stack_aug = np.hstack([X_test_stack, test_mean, test_std, test_rng])
+                    merged["prediction"] = stacking_model.predict(X_test_stack_aug)
                     print(f"  Using stacking meta-learner for ensemble")
                 else:
                     # Weighted average
@@ -1376,6 +1393,14 @@ def _preprocess_simple(df, freq_maps=None, is_train=True):
     feature_cols = [c for c in df.columns if c.startswith("feature_")]
     df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0)
     df[feature_cols] = df[feature_cols].clip(-1e10, 1e10)
+
+    # --- Row-level aggregate features (leakage-free, order-independent) ---
+    feat_mat = df[feature_cols].values  # float32, already fillna/clipped
+    df["feature_row_mean"]  = feat_mat.mean(axis=1).astype(np.float32)
+    df["feature_row_std"]   = feat_mat.std(axis=1).astype(np.float32)
+    df["feature_row_min"]   = feat_mat.min(axis=1).astype(np.float32)
+    df["feature_row_max"]   = feat_mat.max(axis=1).astype(np.float32)
+    df["feature_row_range"] = (feat_mat.max(axis=1) - feat_mat.min(axis=1)).astype(np.float32)
 
     return df, freq_maps
 
