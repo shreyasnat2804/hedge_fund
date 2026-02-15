@@ -1116,6 +1116,21 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     plt.figure(figsize=(14, 5))
                     plt.plot(all_data[:, 0], all_data[:, 1], color="#1f77b4",
                              alpha=0.8, linewidth=0.6, label="Ground Truth")
+
+                    # For VolMatch plots, also show original ensemble predictions
+                    if name.endswith("_VolMatch"):
+                        base_name = name.replace("_VolMatch", "")
+                        if base_name in val_plot_data and val_plot_data[base_name]:
+                            base_data = np.vstack(val_plot_data[base_name])
+                            if len(base_data) > 100_000:
+                                base_idx = np.random.choice(len(base_data), 100_000, replace=False)
+                                base_data = base_data[base_idx]
+                            base_sort = np.argsort(base_data[:, 0])
+                            base_data = base_data[base_sort]
+                            plt.plot(base_data[:, 0], base_data[:, 2], color="#ff7f0e",
+                                     alpha=0.4, linewidth=0.6, label="Prediction (Original)")
+                            del base_data
+
                     plt.plot(all_data[:, 0], all_data[:, 2], color="#d62728",
                              alpha=0.8, linewidth=0.6, label="Prediction")
                     plt.title(f"Validation: {name} — Per-{group_label} (Score: {final_score:.4f})")
@@ -1633,6 +1648,8 @@ def run_postprocessing(args: argparse.Namespace) -> None:
                     plt.figure(figsize=(14, 5))
                     plt.plot(plot_df["ts_index"], plot_df["y_target"],
                              color="#1f77b4", alpha=0.6, linewidth=0.6, label="Ground Truth")
+                    plt.plot(plot_df["ts_index"], plot_df["prediction"],
+                             color="#ff7f0e", alpha=0.4, linewidth=0.6, label="Prediction (Original)")
                     plt.plot(plot_df["ts_index"], plot_df["prediction_vol"],
                              color="#d62728", alpha=0.6, linewidth=0.6,
                              label=f"Prediction (VolMatched, scale={scale:.4f})")
