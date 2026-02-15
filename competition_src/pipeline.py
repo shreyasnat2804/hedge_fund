@@ -24,6 +24,23 @@ from .metrics import verify_submission_df
 from .postprocess import apply_volatility_matching, match_ensemble_volatility
 
 
+def _compute_ensemble_weights(scores: np.ndarray, softmax_temp: float = 0.0) -> np.ndarray:
+    """Compute ensemble weights from validation scores.
+
+    If softmax_temp > 0, uses softmax(scores * temp) to sharpen weights
+    toward better models. Otherwise uses proportional weighting.
+    """
+    if scores.sum() <= 0:
+        return np.ones(len(scores)) / len(scores)
+    if softmax_temp > 0:
+        scaled = scores * softmax_temp
+        scaled = scaled - scaled.max()  # numerical stability
+        exp_s = np.exp(scaled)
+        return exp_s / exp_s.sum()
+    else:
+        return scores / scores.sum()
+
+
 def _unscale_features(df: pd.DataFrame, scaler_state: Optional[Dict]) -> pd.DataFrame:
     """Reverse z-score on feature_* columns so tree models see raw values."""
     cols = [c for c in df.columns if c.startswith("feature_")]
@@ -907,12 +924,10 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
                     if len(code_preds) >= 2:
                         # Weighted average using per-code validation scores
-                        weights = np.array([code_val_scores.get(mn, {}).get(group_tag, 0.0)
-                                            for mn in code_preds.keys()])
-                        if weights.sum() > 0:
-                            weights = weights / weights.sum()
-                        else:
-                            weights = np.ones(len(weights)) / len(weights)
+                        raw_scores = np.array([code_val_scores.get(mn, {}).get(group_tag, 0.0)
+                                               for mn in code_preds.keys()])
+                        softmax_temp = getattr(args, "softmax_temp", 0.0)
+                        weights = _compute_ensemble_weights(raw_scores, softmax_temp)
                         ens_pred = np.average(list(code_preds.values()), axis=0, weights=weights)
                         diff_sq = (y_val - ens_pred) ** 2
                         
@@ -1051,11 +1066,9 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             for name in requested:
                 scores = code_val_scores.get(name, {})
                 global_model_scores[name] = np.mean(list(scores.values())) if scores else 0.0
-            g_weights = np.array([max(global_model_scores.get(n, 0.0), 0.0) for n in requested])
-            if g_weights.sum() > 0:
-                g_weights = g_weights / g_weights.sum()
-            else:
-                g_weights = np.ones(len(g_weights)) / len(g_weights)
+            raw_g = np.array([max(global_model_scores.get(n, 0.0), 0.0) for n in requested])
+            softmax_temp = getattr(args, "softmax_temp", 0.0)
+            g_weights = _compute_ensemble_weights(raw_g, softmax_temp)
             weight_str = ", ".join(f"{n}={w:.3f}" for n, w in zip(requested, g_weights))
             print(f"\nBuilding ensemble (weighted avg: {weight_str})...")
 
