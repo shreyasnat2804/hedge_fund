@@ -23,22 +23,11 @@ from .features import load_code_data, get_unique_codes, get_unique_code_horizons
 from .metrics import verify_submission_df
 from .postprocess import apply_volatility_matching, match_ensemble_volatility
 
-
-def _compute_ensemble_weights(scores: np.ndarray, softmax_temp: float = 0.0) -> np.ndarray:
-    """Compute ensemble weights from validation scores.
-
-    If softmax_temp > 0, uses softmax(scores * temp) to sharpen weights
-    toward better models. Otherwise uses proportional weighting.
-    """
-    if scores.sum() <= 0:
-        return np.ones(len(scores)) / len(scores)
-    if softmax_temp > 0:
-        scaled = scores * softmax_temp
-        scaled = scaled - scaled.max()  # numerical stability
-        exp_s = np.exp(scaled)
-        return exp_s / exp_s.sum()
-    else:
-        return scores / scores.sum()
+# Import from refactored modules
+from .preprocessing import _preprocess_simple, _get_feature_cols
+from .tuning import _TUNE_CONFIGS, _get_model_class
+from .training import _score_fn, train_code
+from .ensemble import _compute_ensemble_weights, build_ensemble_submission
 
 
 def _unscale_features(df: pd.DataFrame, scaler_state: Optional[Dict]) -> pd.DataFrame:
@@ -68,44 +57,11 @@ def _sliding_window_update(
     new_rows: pd.DataFrame,
     max_size: int,
 ) -> pd.DataFrame:
-    """Keep the most recent max_size rows seen so far.
-
-    Unlike reservoir sampling (uniform random), this guarantees the training
-    data for tree/boosting models is always the rows closest in time to the
-    test period. For financial time-series where recent data is more
-    predictive, this is strictly better than uniform sampling.
-    """
+    """Keep the most recent max_size rows seen so far."""
     if window is None or len(window) == 0:
         return new_rows.tail(max_size).reset_index(drop=True)
     combined = pd.concat([window, new_rows], ignore_index=True)
     return combined.tail(max_size).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
-# Feature column list builder
-# ---------------------------------------------------------------------------
-
-def _get_feature_cols(df: pd.DataFrame) -> List[str]:
-    """Return the list of feature columns used for model input."""
-    encoded_cols = [
-        "horizon_ord", "sub_code_freq", "sub_category_freq", "code_freq",
-    ]
-    feature_cols = [c for c in df.columns if c.startswith("feature_")]
-    extra = [c for c in encoded_cols if c in df.columns]
-    return feature_cols + extra
-
-
-def _score_fn(y, pred, w):
-    """Weighted RMSE competition score. Returns (score, ratio)."""
-    y = np.asarray(y, dtype=np.float64)
-    pred = np.asarray(pred, dtype=np.float64)
-    w = np.asarray(w, dtype=np.float64)
-    denom = np.sum(w * y ** 2)
-    if denom == 0:
-        return 0.0, 1.0
-    ratio = float(np.sum(w * (y - pred) ** 2) / denom)
-    score = float(np.sqrt(max(0.0, 1.0 - min(ratio, 1.0))))
-    return score, ratio
 
 
 # ---------------------------------------------------------------------------
@@ -637,15 +593,8 @@ def run_pipeline_per_model(args: argparse.Namespace) -> None:
 def run_pipeline_per_code(args: argparse.Namespace) -> None:
     """Train independent models per code with hyperparameter tuning.
 
-    For each code:
-        1. Load train rows (PyArrow filtered read)
-        2. Simple preprocess (fillna, freq encode, no z-score)
-        3. Three-way temporal split: train / tune / val
-        4. Tune hyperparameters on tune set
-        5. Train best config on train+tune, score on val
-        6. Retrain on ALL code data, predict test
-
-    Results saved to models/<ModelName>/.
+    Delegates per-code training to training.train_code() and ensemble
+    building to ensemble.build_ensemble_submission().
     """
     verbose = getattr(args, "verbose", True)
     log_file = getattr(args, "log_file", "logs/log.txt")
@@ -690,11 +639,8 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         # Dynamic ensemble name
         ensemble_name = "Ensemble"
         if len(requested) > 1:
-            # Sort to ensure consistent naming regardless of input order
             sorted_models = sorted(requested)
-            # Create a name like Ensemble_ModelA_ModelB
             ensemble_name = f"Ensemble_{'_'.join(sorted_models)}"
-            # Truncate if too long (filesystem limits)
             if len(ensemble_name) > 200:
                 ensemble_name = ensemble_name[:200]
 
@@ -715,325 +661,125 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
         partial_validation = {name: [] for name in track_models}
         val_plot_data = {name: [] for name in track_models}
 
-        # Per-model per-code validation scores for weighted ensembling
         code_val_scores = {name: {} for name in requested}
-        # Stacking data: per-code val predictions and targets
-        stacking_val_data = []  # list of (X_stack, y, w) per code
+        stacking_val_data = []
 
         pipeline_start = time.time()
 
         # =================================================================
-        # PHASE 2: PER-GROUP LOOP
+        # PHASE 2: PER-GROUP LOOP (delegated to train_code)
         # =================================================================
         for group_idx, (code, horizon) in enumerate(groups):
             group_start = time.time()
             group_tag = f"{code}_h{horizon}" if horizon is not None else code
             print(f"\n--- [{group_idx+1}/{len(groups)}] {group_tag} ---")
 
+            result = train_code(
+                code=code,
+                horizon=horizon,
+                train_parquet=train_parquet,
+                test_parquet=test_parquet,
+                requested=requested,
+                train_cutoff=train_cutoff,
+                val_cutoff=val_cutoff,
+                args=args,
+            )
 
-            # ----- 1. LOAD & PREPROCESS -----
-            df_all = load_code_data(train_parquet, code, horizon=horizon)
-            print(f"  Total rows: {len(df_all):,}")
-
-            if df_all.empty:
-                print(f"  Skipping {group_tag}: no data")
-                continue
-
-            df_all, freq_maps = _preprocess_simple(df_all, is_train=True)
-            features = _get_feature_cols(df_all)
-
-            # ----- 2. THREE-WAY TEMPORAL SPLIT -----
-            train_mask = df_all["ts_index"] < train_cutoff
-            tune_mask = (df_all["ts_index"] >= train_cutoff) & (df_all["ts_index"] < val_cutoff)
-            val_mask = df_all["ts_index"] >= val_cutoff
-
-            df_train = df_all[train_mask]
-            df_tune = df_all[tune_mask]
-            df_val = df_all[val_mask]
-
-            print(f"  Train: {len(df_train):,} | Tune: {len(df_tune):,} | Val: {len(df_val):,}")
-
-            if df_train.empty or len(df_train) < 100:
-                print(f"  Skipping {group_tag}: insufficient train data")
-                del df_all
-                gc.collect()
-                continue
-
-            X_train = df_train[features]
-            y_train = df_train["y_target"]
-            w_train = df_train["weight"]
-
-            has_tune = not df_tune.empty
-            X_tune = df_tune[features] if has_tune else None
-            y_tune = df_tune["y_target"].values if has_tune else None
-            w_tune = df_tune["weight"].values if has_tune else None
-
-            # Time-weighted samples (upweight recent data)
-            if getattr(args, "time_weight", True):
-                min_ts = df_train["ts_index"].min()
-                max_ts = df_train["ts_index"].max()
-                diff = max_ts - min_ts
-                if diff > 0:
-                    time_factor = (df_train["ts_index"] - min_ts) / diff
-                    w_train = w_train * (1.0 + 2.0 * time_factor)
-
-
-            # ----- 3. TUNE & TRAIN PER MODEL -----
-            code_models = {}
-
+            # Accumulate results from train_code
             for model_name in requested:
-                model_class = _get_model_class(model_name)
-                if model_class is None:
-                    print(f"  {model_name}: not installed, skipping")
-                    continue
+                if model_name in result["submissions"]:
+                    partial_submissions[model_name].append(result["submissions"][model_name])
 
-                configs = _TUNE_CONFIGS.get(model_name, [])
-                if not configs:
-                    print(f"  {model_name}: no tuning configs, skipping")
-                    continue
+                if model_name in result["val_stats"]:
+                    val_stats[model_name]["num"] += result["val_stats"][model_name]["num"]
+                    val_stats[model_name]["den"] += result["val_stats"][model_name]["den"]
 
-                # Tune on tune set
-                best_config = configs[0]
-                best_tune_score = 0.0
-                best_ratio = float("inf")
-
-                if has_tune:
-                    for i, config in enumerate(configs):
-                        m = model_class(**config)
-                        try:
-                            m.fit(X_train, y_train, sample_weight=w_train)
-                        except TypeError:
-                            m.fit(X_train, y_train)
-                        preds = m.predict(X_tune)
-                        s, r = _score_fn(y_tune, preds, w_tune)
-                        if s > best_tune_score or (s == best_tune_score and r < best_ratio):
-                            best_tune_score = s
-                            best_ratio = r
-                            best_config = config
-                        del m
-                        gc.collect()
-
-                # Regime shift detection: if tune score is 0, check volatility
-                regime_scale = None
-                if has_tune and best_tune_score == 0.0 and getattr(args, "regime_adjust", True):
-                    train_std = y_train.std()
-                    tune_std = y_tune.std()
-                    if train_std > 0 and tune_std > 0:
-                        regime_scale = float(tune_std / train_std)
-                        print(f"    Regime shift detected: train_std={train_std:.4f}, tune_std={tune_std:.4f}, scale={regime_scale:.4f}")
-
-                # Train on train+tune with best config
-
-                if has_tune:
-                    X_tt = pd.concat([X_train, df_tune[features]], ignore_index=True)
-                    y_tt = pd.concat([y_train, df_tune["y_target"]], ignore_index=True)
-                    w_tt = pd.concat([w_train, df_tune["weight"]], ignore_index=True)
-                else:
-                    X_tt, y_tt, w_tt = X_train, y_train, w_train
-
-                if getattr(args, "time_weight", True) and has_tune:
-                     ts_tt = pd.concat([df_train["ts_index"], df_tune["ts_index"]], ignore_index=True)
-                     min_ts = ts_tt.min()
-                     max_ts = ts_tt.max()
-                     diff = max_ts - min_ts
-                     if diff > 0:
-                         time_factor = (ts_tt - min_ts) / diff
-                         w_tt = w_tt * (1.0 + 2.0 * time_factor)
-
-
-                t0 = time.time()
-                model = model_class(**best_config)
-                try:
-                    model.fit(X_tt, y_tt, sample_weight=w_tt)
-                except TypeError:
-                    model.fit(X_tt, y_tt)
-                print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f})")
-
-                code_models[model_name] = (model, best_config, regime_scale)
-                del X_tt, y_tt, w_tt
-                gc.collect()
-
-            # ----- 4. VALIDATE -----
-            if not df_val.empty:
-                X_val = df_val[features]
-                y_val = df_val["y_target"].values
-                w_val = df_val["weight"].values
-                ts_val = df_val["ts_index"].values
-
-                for model_name, (model, _, reg_scale) in code_models.items():
-                    try:
-                        preds = model.predict(X_val)
-                    except Exception:
-                        preds = np.zeros(len(df_val))
-
-                    if hasattr(preds, "values"):
-                        preds = preds.values
-
-                    if reg_scale is not None and reg_scale < 0.8:
-                        preds = preds * reg_scale
-
-
-                    diff_sq = (y_val - preds) ** 2
-                    val_stats[model_name]["num"] += np.sum(w_val * diff_sq)
-                    val_stats[model_name]["den"] += np.sum(w_val * (y_val ** 2))
-
-                    code_score, _ = _score_fn(y_val, preds, w_val)
-                    code_val_scores[model_name][group_tag] = max(code_score, 0.0)
+                if model_name in result["val_scores"]:
+                    code_val_scores[model_name][group_tag] = result["val_scores"][model_name]
 
                     group_dir = root / "models" / model_name / f"per_{group_label}"
                     group_dir.mkdir(parents=True, exist_ok=True)
                     (group_dir / f"{group_tag}_meta.txt").write_text(
-                        f"score: {code_score:.6f}\n"
+                        f"score: {result['val_scores'][model_name]:.6f}\n"
                     )
 
+                if model_name in result["val_plot"]:
+                    plot_arr = result["val_plot"][model_name]
+                    if plot_arr is not None:
+                        val_plot_data[model_name].append(plot_arr)
 
-                    mask = np.random.rand(len(preds)) < 0.1
-                    if mask.any():
-                        val_plot_data[model_name].append(
-                            np.column_stack((ts_val[mask], y_val[mask], preds[mask]))
+                if model_name in result["val_preds"]:
+                    partial_validation[model_name].append(result["val_preds"][model_name])
+
+            # Ensemble validation scoring (inline, needs cross-model data)
+            if (getattr(args, "ensemble", True) and len(requested) > 1
+                    and len(result["val_preds"]) >= 2):
+                # Build ensemble from per-model val predictions
+                first_key = next(iter(result["val_preds"]))
+                val_df = result["val_preds"][first_key]
+                y_val = val_df["y_target"].values
+                w_val = val_df["weight"].values
+                ts_val = val_df["ts_index"].values
+
+                raw_scores = np.array([code_val_scores.get(mn, {}).get(group_tag, 0.0)
+                                       for mn in result["val_preds"].keys()])
+                softmax_temp = getattr(args, "softmax_temp", 0.0)
+                weights = _compute_ensemble_weights(raw_scores, softmax_temp)
+                preds_list = [vp["prediction"].values for vp in result["val_preds"].values()]
+                ens_pred = np.average(preds_list, axis=0, weights=weights)
+
+                diff_sq = (y_val - ens_pred) ** 2
+                val_stats[ensemble_name]["num"] += np.sum(w_val * diff_sq)
+                val_stats[ensemble_name]["den"] += np.sum(w_val * (y_val ** 2))
+
+                if getattr(args, "volatility_match", False):
+                    vol_name = f"{ensemble_name}_VolMatch"
+                    if vol_name not in val_stats:
+                        val_stats[vol_name] = {"num": 0.0, "den": 0.0}
+                        track_models.append(vol_name)
+                        val_plot_data[vol_name] = []
+                        partial_validation[vol_name] = []
+
+                    std_y = np.std(y_val)
+                    ens_pred_vol = apply_volatility_matching(ens_pred, target_std=std_y)
+                    diff_sq_vol = (y_val - ens_pred_vol) ** 2
+                    val_stats[vol_name]["num"] += np.sum(w_val * diff_sq_vol)
+                    val_stats[vol_name]["den"] += np.sum(w_val * (y_val ** 2))
+
+                mask = np.random.rand(len(ens_pred)) < 0.1
+                if mask.any():
+                    val_plot_data[ensemble_name].append(
+                        np.column_stack((ts_val[mask], y_val[mask], ens_pred[mask]))
+                    )
+                    if getattr(args, "volatility_match", False):
+                        val_plot_data[vol_name].append(
+                            np.column_stack((ts_val[mask], y_val[mask], ens_pred_vol[mask]))
                         )
 
-                    # Collect validation results for saving
-                    val_res_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
-                    val_res_df["prediction"] = preds
-                    partial_validation[model_name].append(val_res_df)
+                ens_val_df = val_df[["id", "ts_index", "y_target", "weight"]].copy()
+                ens_val_df["prediction"] = ens_pred
+                partial_validation[ensemble_name].append(ens_val_df)
 
+                if getattr(args, "volatility_match", False):
+                    vol_val_df = val_df[["id", "ts_index", "y_target", "weight"]].copy()
+                    vol_val_df["prediction"] = ens_pred_vol
+                    partial_validation[vol_name].append(vol_val_df)
 
+            # Stacking data
+            if (getattr(args, "stacking", False) and len(result["val_preds"]) >= 2):
+                first_key = next(iter(result["val_preds"]))
+                val_df = result["val_preds"][first_key]
+                y_val = val_df["y_target"].values
+                w_val = val_df["weight"].values
+                ordered_names = sorted(result["val_preds"].keys())
+                X_stack = np.column_stack([result["val_preds"][n]["prediction"].values for n in ordered_names])
+                stacking_val_data.append((X_stack, y_val.copy(), w_val.copy()))
 
-                # Collect stacking data (val predictions from each model)
-                if getattr(args, "stacking", False) and len(code_models) >= 2:
-                    stack_cols = {}
-                    for model_name, (model, _, _) in code_models.items():
-                        try:
-                            stack_cols[model_name] = model.predict(X_val)
-                        except Exception:
-                            stack_cols[model_name] = np.zeros(len(df_val))
-                    if len(stack_cols) >= 2:
-                        ordered_names = sorted(stack_cols.keys())
-                        X_stack = np.column_stack([stack_cols[n] for n in ordered_names])
-                        stacking_val_data.append((X_stack, y_val.copy(), w_val.copy()))
-
-                # Ensemble validation scoring
-                if getattr(args, "ensemble", True) and len(requested) > 1:
-                    code_preds = {}
-                    for model_name, (model, _, _) in code_models.items():
-                        try:
-                            code_preds[model_name] = model.predict(X_val)
-                        except Exception:
-                            code_preds[model_name] = np.zeros(len(df_val))
-
-                    if len(code_preds) >= 2:
-                        # Weighted average using per-code validation scores
-                        raw_scores = np.array([code_val_scores.get(mn, {}).get(group_tag, 0.0)
-                                               for mn in code_preds.keys()])
-                        softmax_temp = getattr(args, "softmax_temp", 0.0)
-                        weights = _compute_ensemble_weights(raw_scores, softmax_temp)
-                        ens_pred = np.average(list(code_preds.values()), axis=0, weights=weights)
-                        diff_sq = (y_val - ens_pred) ** 2
-                        
-                        val_stats[ensemble_name]["num"] += np.sum(w_val * diff_sq)
-                        val_stats[ensemble_name]["den"] += np.sum(w_val * (y_val ** 2))
-
-                        # Volatility Matching (Validation)
-                        if getattr(args, "volatility_match", False):
-                            vol_name = f"{ensemble_name}_VolMatch"
-                            if vol_name not in val_stats:
-                                val_stats[vol_name] = {"num": 0.0, "den": 0.0}
-                                track_models.append(vol_name)
-                                val_plot_data[vol_name] = []
-                                partial_validation[vol_name] = []
-
-                            # Apply volatility matching using helper
-                            std_y = np.std(y_val)
-                            ens_pred_vol = apply_volatility_matching(ens_pred, target_std=std_y)
-
-                            diff_sq_vol = (y_val - ens_pred_vol) ** 2
-                            val_stats[vol_name]["num"] += np.sum(w_val * diff_sq_vol)
-                            val_stats[vol_name]["den"] += np.sum(w_val * (y_val ** 2))
-
-                        mask = np.random.rand(len(ens_pred)) < 0.1
-                        if mask.any():
-                            val_plot_data[ensemble_name].append(
-                                np.column_stack((ts_val[mask], y_val[mask], ens_pred[mask]))
-                            )
-                            if getattr(args, "volatility_match", False):
-                                val_plot_data[vol_name].append(
-                                    np.column_stack((ts_val[mask], y_val[mask], ens_pred_vol[mask]))
-                                )
-
-                        # Collect ensemble validation results for saving
-                        ens_val_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
-                        ens_val_df["prediction"] = ens_pred
-                        partial_validation[ensemble_name].append(ens_val_df)
-
-                        if getattr(args, "volatility_match", False):
-                            vol_val_df = df_val[["id", "ts_index", "y_target", "weight"]].copy()
-                            vol_val_df["prediction"] = ens_pred_vol
-                            partial_validation[vol_name].append(vol_val_df)
-
-
-            # ----- 5. PREDICT TEST (retrain on ALL code data) -----
-
-            for model_name, (_, best_config, reg_scale) in code_models.items():
-                model_class = _get_model_class(model_name)
-                final_model = model_class(**best_config)
-
-                
-                # Time-weighted samples for final retrain
-                if getattr(args, "time_weight", True):
-                    min_ts = df_all["ts_index"].min()
-                    max_ts = df_all["ts_index"].max()
-                    diff = max_ts - min_ts
-                    if diff > 0:
-                        time_factor = (df_all["ts_index"] - min_ts) / diff
-                        w_all = df_all["weight"] * (1.0 + 2.0 * time_factor)
-                    else:
-                        w_all = df_all["weight"]
-                else:
-                    w_all = df_all["weight"]
-
-                try:
-                    final_model.fit(
-                        df_all[features], df_all["y_target"],
-                        sample_weight=w_all,
-                    )
-
-                except TypeError:
-                    final_model.fit(df_all[features], df_all["y_target"])
-
-                df_test = load_code_data(test_parquet, code, horizon=horizon)
-                if not df_test.empty:
-                    df_test, _ = _preprocess_simple(
-                        df_test, freq_maps=freq_maps, is_train=False
-                    )
-                    test_features = _get_feature_cols(df_test)
-                    ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
-
-                    try:
-                        preds = final_model.predict(df_test[test_features])
-                    except Exception:
-                        preds = np.zeros(len(df_test))
-
-                    if hasattr(preds, "values"):
-                        preds = preds.values
-
-                    if reg_scale is not None and reg_scale < 0.8:
-                         preds = preds * reg_scale
-
-                    partial_submissions[model_name].append(
-                        pd.DataFrame({"id": ids, "prediction": preds})
-                    )
-
-
-                del final_model, df_test
-                gc.collect()
-
-            # ----- 6. CLEANUP -----
             elapsed = time.time() - group_start
             print(f"  {group_tag} done ({elapsed:.1f}s)")
             print_ram_usage()
 
-            del df_all, df_train, df_tune, df_val, code_models
+            del result
             gc.collect()
 
         # =================================================================
@@ -1052,7 +798,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             y_stack_all = np.concatenate([y for _, y, _ in stacking_val_data])
             w_stack_all = np.concatenate([w for _, _, w in stacking_val_data])
 
-            # Augment with prediction dispersion metadata
             stack_mean = X_stack_all.mean(axis=1, keepdims=True)
             stack_std  = X_stack_all.std(axis=1, keepdims=True)
             stack_rng  = X_stack_all.max(axis=1, keepdims=True) - X_stack_all.min(axis=1, keepdims=True)
@@ -1074,7 +819,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
             gc.collect()
 
         if getattr(args, "ensemble", True) and len(requested) > 1:
-            # Compute global model weights from validation scores
             global_model_scores = {}
             for name in requested:
                 scores = code_val_scores.get(name, {})
@@ -1100,11 +844,9 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 pred_cols = [c for c in merged.columns if c.startswith("pred_")]
 
                 if stacking_model is not None:
-                    # Use stacking meta-learner for final predictions
                     ordered_names = sorted(requested)
                     ordered_cols = [f"pred_{n}" for n in ordered_names]
                     X_test_stack = merged[ordered_cols].values
-                    # Same augmentation as training
                     test_mean = X_test_stack.mean(axis=1, keepdims=True)
                     test_std  = X_test_stack.std(axis=1, keepdims=True)
                     test_rng  = X_test_stack.max(axis=1, keepdims=True) - X_test_stack.min(axis=1, keepdims=True)
@@ -1112,7 +854,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     merged["prediction"] = stacking_model.predict(X_test_stack_aug)
                     print(f"  Using stacking meta-learner for ensemble")
                 else:
-                    # Weighted average
                     weight_map = {f"pred_{n}": w for n, w in zip(requested, g_weights)}
                     merged["prediction"] = sum(merged[col] * weight_map[col] for col in pred_cols)
 
@@ -1121,32 +862,20 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 merged[["id", "prediction"]].to_csv(ensemble_dir / "submission.csv", index=False)
 
                 if getattr(args, "volatility_match", False):
-                    # Use helper function for ensemble volatility matching
-                    # Calculate global std of the ENSEMBLE PREDICTIONS and scale to typical target std (~2.15 for z-score data)
-                    # Or simpler: Just re-scale the final prediction column to have std=1.0 if the target is z-scored
-                    
-                    # We create a temporary DataFrame to use the helper function logic easily or just pass arrays
-                    # Since we only have the merged DataFrame here, let's just calculate component stds manually 
-                    # or replicate the helper logic inline for efficiency, OR import the helper.
-                    
                     try:
                         matched_preds = match_ensemble_volatility(
-                            merged, 
-                            component_cols=pred_cols, 
-                            ensemble_col="prediction"
+                            merged, component_cols=pred_cols, ensemble_col="prediction"
                         )
                         merged["prediction_vol"] = matched_preds
-                        
                         vol_sub_path = ensemble_dir / "submission_vol_matched.csv"
-                        merged[["id", "prediction_vol"]].rename(columns={"prediction_vol": "prediction"}).to_csv(vol_sub_path, index=False)
-                        
+                        merged[["id", "prediction_vol"]].rename(
+                            columns={"prediction_vol": "prediction"}
+                        ).to_csv(vol_sub_path, index=False)
                         scale_factor = matched_preds.std() / merged["prediction"].std() if merged["prediction"].std() > 1e-9 else 1.0
                         print(f"  {ensemble_name} (VolMatched): OK (scale={scale_factor:.4f})")
-                        
                         merged.drop(columns=["prediction_vol"], inplace=True)
-                        
                     except Exception as e:
-                         print(f"  {ensemble_name} (VolMatched): FAILED — {e}")
+                        print(f"  {ensemble_name} (VolMatched): FAILED — {e}")
 
                 try:
                     verify_submission_df(merged[["id", "prediction"]], EXPECTED_SUBMISSION_ROWS)
@@ -1155,13 +884,11 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     print(f"  {ensemble_name}: WARN — {e}")
 
         for name in requested:
-
             if not partial_submissions[name]:
                 print(f"  {name}: no predictions")
                 continue
 
             merged = pd.concat(partial_submissions[name], ignore_index=True)
-
             model_dir = root / "models" / name
             model_dir.mkdir(parents=True, exist_ok=True)
             merged.to_csv(model_dir / "submission.csv", index=False)
@@ -1171,14 +898,12 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 print(f"  {name}: OK ({len(merged)} rows, {merged['id'].nunique()} unique IDs)")
             except ValueError as e:
                 print(f"  {name}: WARN — {e}")
-
             del merged
 
         print("\nScores:")
         for name in track_models:
             if name not in val_stats:
                 continue
-            
             num = val_stats[name]["num"]
             den = val_stats[name]["den"]
             if den > 0:
@@ -1201,7 +926,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                 val_merged.to_csv(model_dir / "validation.csv", index=False)
                 del val_merged
 
-
             if val_plot_data[name]:
                 try:
                     all_data = np.vstack(val_plot_data[name])
@@ -1215,7 +939,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
                     plt.plot(all_data[:, 0], all_data[:, 1], color="#1f77b4",
                              alpha=0.8, linewidth=0.6, label="Ground Truth")
 
-                    # For VolMatch plots, also show original ensemble predictions
                     if name.endswith("_VolMatch"):
                         base_name = name.replace("_VolMatch", "")
                         if base_name in val_plot_data and val_plot_data[base_name]:
@@ -1263,165 +986,6 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 # Global pipeline with hyperparameter tuning
 # ---------------------------------------------------------------------------
-
-_TUNE_CONFIGS = {
-    "LightGBM": [
-        dict(n_estimators=500, num_leaves=63, learning_rate=0.05,
-             min_child_samples=50, reg_alpha=0.1, reg_lambda=0.1,
-             subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
-        dict(n_estimators=1000, num_leaves=127, learning_rate=0.03,
-             min_child_samples=20, reg_alpha=0.5, reg_lambda=0.5,
-             subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
-        dict(n_estimators=500, num_leaves=255, learning_rate=0.05,
-             min_child_samples=30, reg_alpha=0.01, reg_lambda=0.01,
-             subsample=0.7, colsample_bytree=0.7, n_jobs=-1, verbose=-1, random_state=42),
-    ],
-    "HistGradientBoosting": [
-        dict(max_iter=500, max_depth=8, learning_rate=0.05, min_samples_leaf=50, random_state=42),
-        dict(max_iter=1000, max_depth=10, learning_rate=0.03, min_samples_leaf=20, random_state=42),
-        dict(max_iter=500, max_depth=6, learning_rate=0.05, min_samples_leaf=30, random_state=42),
-    ],
-    "XGBoost": [
-        dict(n_estimators=500, max_depth=8, learning_rate=0.05,
-             subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
-             n_jobs=-1, verbosity=0, random_state=42),
-        dict(n_estimators=1000, max_depth=10, learning_rate=0.03,
-             subsample=0.8, colsample_bytree=0.8, reg_alpha=0.5, reg_lambda=0.5,
-             n_jobs=-1, verbosity=0, random_state=42),
-        dict(n_estimators=500, max_depth=6, learning_rate=0.05,
-             subsample=0.7, colsample_bytree=0.7, reg_alpha=0.01, reg_lambda=0.01,
-             n_jobs=-1, verbosity=0, random_state=42),
-    ],
-    "CatBoost": [
-        dict(iterations=500, depth=8, learning_rate=0.05,
-             subsample=0.8, reg_lambda=1.0, verbose=0, random_state=42),
-        dict(iterations=1000, depth=10, learning_rate=0.03,
-             subsample=0.8, reg_lambda=0.5, verbose=0, random_state=42),
-        dict(iterations=500, depth=6, learning_rate=0.05,
-             subsample=0.7, reg_lambda=2.0, verbose=0, random_state=42),
-    ],
-    "ExtraTrees": [
-        dict(n_estimators=200, max_depth=12, min_samples_leaf=20,
-             max_features=0.8, n_jobs=-1, random_state=42),
-        dict(n_estimators=300, max_depth=16, min_samples_leaf=10,
-             max_features=0.7, n_jobs=-1, random_state=42),
-        dict(n_estimators=500, max_depth=None, min_samples_leaf=50,
-             max_features=0.6, n_jobs=-1, random_state=42),
-    ],
-    "RandomForest": [
-        dict(n_estimators=200, max_depth=12, min_samples_leaf=20,
-             max_features=0.8, n_jobs=-1, random_state=42),
-        dict(n_estimators=300, max_depth=16, min_samples_leaf=10,
-             max_features="sqrt", n_jobs=-1, random_state=42),
-        dict(n_estimators=500, max_depth=None, min_samples_leaf=50,
-             max_features=0.6, n_jobs=-1, random_state=42),
-    ],
-    "Ridge": [
-        dict(alpha=0.1),
-        dict(alpha=1.0),
-        dict(alpha=10.0),
-    ],
-}
-
-
-def _get_model_class(name: str):
-    """Return the model class for a given name, or None if unavailable."""
-    if name == "HistGradientBoosting":
-        from sklearn.ensemble import HistGradientBoostingRegressor
-        return HistGradientBoostingRegressor
-    elif name == "LightGBM":
-        try:
-            from lightgbm import LGBMRegressor
-            return LGBMRegressor
-        except ImportError:
-            return None
-    elif name == "XGBoost":
-        try:
-            from xgboost import XGBRegressor
-            return XGBRegressor
-        except ImportError:
-            return None
-    elif name == "CatBoost":
-        try:
-            from catboost import CatBoostRegressor
-            return CatBoostRegressor
-        except ImportError:
-            return None
-    elif name == "ExtraTrees":
-        from sklearn.ensemble import ExtraTreesRegressor
-        return ExtraTreesRegressor
-    elif name == "RandomForest":
-        from sklearn.ensemble import RandomForestRegressor
-        return RandomForestRegressor
-    elif name == "Ridge":
-        from sklearn.linear_model import Ridge
-        return Ridge
-    return None
-
-
-def _preprocess_simple(df, freq_maps=None, is_train=True):
-    """Simple preprocessing for global pipeline. No z-score scaling.
-
-    Steps: downcast float64→float32 first (halves memory), drop
-    feature_ce/cf, frequency-encode categoricals, fillna(0), clip.
-    Modifies df in-place to avoid doubling memory.
-    """
-    # Downcast FIRST to halve memory before any other operations
-    float64_cols = df.select_dtypes(include=["float64"]).columns
-    if len(float64_cols) > 0:
-        df[float64_cols] = df[float64_cols].astype(np.float32)
-
-    drop_cols = [c for c in ["feature_ce", "feature_cf"] if c in df.columns]
-    if drop_cols:
-        df = df.drop(columns=drop_cols)
-
-    cat_cols = ["code", "sub_code", "sub_category"]
-    if is_train:
-        if freq_maps is None:
-            freq_maps = {}
-        for col in cat_cols:
-            if col in df.columns:
-                freq_maps[col] = df[col].value_counts(normalize=True).to_dict()
-
-    if freq_maps:
-        for col in cat_cols:
-            if col in df.columns and col in freq_maps:
-                df[f"{col}_freq"] = df[col].map(freq_maps[col]).fillna(0).astype(np.float32)
-
-    if "horizon" in df.columns:
-        df["horizon_ord"] = df["horizon"].astype(np.float32)
-
-    feature_cols = [c for c in df.columns if c.startswith("feature_")]
-    df[feature_cols] = df[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(0)
-    df[feature_cols] = df[feature_cols].clip(-1e10, 1e10)
-
-    # --- Row-level aggregate features (leakage-free, order-independent) ---
-    feat_mat = df[feature_cols].values  # float32, already fillna/clipped
-    df["feature_row_mean"]  = feat_mat.mean(axis=1).astype(np.float32)
-    df["feature_row_std"]   = feat_mat.std(axis=1).astype(np.float32)
-    df["feature_row_min"]   = feat_mat.min(axis=1).astype(np.float32)
-    df["feature_row_max"]   = feat_mat.max(axis=1).astype(np.float32)
-    df["feature_row_range"] = (feat_mat.max(axis=1) - feat_mat.min(axis=1)).astype(np.float32)
-
-    # --- Temporal lag features (causal, per-code) ---
-    # Data is per-code in run_pipeline_per_code; sort by ts_index for rolling
-    if "ts_index" in df.columns:
-        df = df.sort_values("ts_index").reset_index(drop=True)
-
-        rm = df["feature_row_mean"]
-        df["feature_rm_roll5"]  = rm.rolling(5, min_periods=1).mean().astype(np.float32)
-        df["feature_rm_roll20"] = rm.rolling(20, min_periods=1).mean().astype(np.float32)
-        df["feature_rm_std20"]  = rm.rolling(20, min_periods=1).std().fillna(0).astype(np.float32)
-        df["feature_rm_diff1"]  = rm.diff(1).fillna(0).astype(np.float32)
-
-        rs = df["feature_row_std"]
-        df["feature_rs_roll10"] = rs.rolling(10, min_periods=1).mean().astype(np.float32)
-
-        ts = df["ts_index"].astype(np.float32)
-        df["feature_ts_norm"] = ((ts - ts.min()) / max(ts.max() - ts.min(), 1)).astype(np.float32)
-
-    return df, freq_maps
-
 
 def run_pipeline_global(args: argparse.Namespace) -> None:
     """Global model pipeline with hyperparameter tuning.
