@@ -1266,39 +1266,39 @@ def run_pipeline_per_code(args: argparse.Namespace) -> None:
 
 _TUNE_CONFIGS = {
     "LightGBM": [
-        dict(n_estimators=100, num_leaves=63, learning_rate=0.01,
+        dict(n_estimators=500, num_leaves=63, learning_rate=0.05,
              min_child_samples=50, reg_alpha=0.1, reg_lambda=0.1,
              subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
-        dict(n_estimators=200, num_leaves=127, learning_rate=0.02,
+        dict(n_estimators=1000, num_leaves=127, learning_rate=0.03,
              min_child_samples=20, reg_alpha=0.5, reg_lambda=0.5,
              subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
-        dict(n_estimators=300, num_leaves=63, learning_rate=0.01,
-             min_child_samples=50, reg_alpha=0.1, reg_lambda=0.1,
+        dict(n_estimators=500, num_leaves=255, learning_rate=0.05,
+             min_child_samples=30, reg_alpha=0.01, reg_lambda=0.01,
              subsample=0.7, colsample_bytree=0.7, n_jobs=-1, verbose=-1, random_state=42),
     ],
     "HistGradientBoosting": [
-        dict(max_iter=100, max_depth=6, learning_rate=0.01, min_samples_leaf=50, random_state=42),
-        dict(max_iter=200, max_depth=8, learning_rate=0.02, min_samples_leaf=20, random_state=42),
-        dict(max_iter=300, max_depth=6, learning_rate=0.01, min_samples_leaf=50, random_state=42),
+        dict(max_iter=500, max_depth=8, learning_rate=0.05, min_samples_leaf=50, random_state=42),
+        dict(max_iter=1000, max_depth=10, learning_rate=0.03, min_samples_leaf=20, random_state=42),
+        dict(max_iter=500, max_depth=6, learning_rate=0.05, min_samples_leaf=30, random_state=42),
     ],
     "XGBoost": [
-        dict(n_estimators=100, max_depth=6, learning_rate=0.01,
+        dict(n_estimators=500, max_depth=8, learning_rate=0.05,
              subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
              n_jobs=-1, verbosity=0, random_state=42),
-        dict(n_estimators=200, max_depth=8, learning_rate=0.02,
-             subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
+        dict(n_estimators=1000, max_depth=10, learning_rate=0.03,
+             subsample=0.8, colsample_bytree=0.8, reg_alpha=0.5, reg_lambda=0.5,
              n_jobs=-1, verbosity=0, random_state=42),
-        dict(n_estimators=300, max_depth=6, learning_rate=0.01,
-             subsample=0.7, colsample_bytree=0.7, reg_alpha=0.1, reg_lambda=0.1,
+        dict(n_estimators=500, max_depth=6, learning_rate=0.05,
+             subsample=0.7, colsample_bytree=0.7, reg_alpha=0.01, reg_lambda=0.01,
              n_jobs=-1, verbosity=0, random_state=42),
     ],
     "CatBoost": [
-        dict(iterations=100, depth=6, learning_rate=0.01,
+        dict(iterations=500, depth=8, learning_rate=0.05,
              subsample=0.8, reg_lambda=1.0, verbose=0, random_state=42),
-        dict(iterations=200, depth=8, learning_rate=0.02,
-             subsample=0.8, reg_lambda=1.0, verbose=0, random_state=42),
-        dict(iterations=300, depth=6, learning_rate=0.01,
-             subsample=0.7, reg_lambda=1.0, verbose=0, random_state=42),
+        dict(iterations=1000, depth=10, learning_rate=0.03,
+             subsample=0.8, reg_lambda=0.5, verbose=0, random_state=42),
+        dict(iterations=500, depth=6, learning_rate=0.05,
+             subsample=0.7, reg_lambda=2.0, verbose=0, random_state=42),
     ],
     "ExtraTrees": [
         dict(n_estimators=200, max_depth=12, min_samples_leaf=20,
@@ -1402,6 +1402,23 @@ def _preprocess_simple(df, freq_maps=None, is_train=True):
     df["feature_row_min"]   = feat_mat.min(axis=1).astype(np.float32)
     df["feature_row_max"]   = feat_mat.max(axis=1).astype(np.float32)
     df["feature_row_range"] = (feat_mat.max(axis=1) - feat_mat.min(axis=1)).astype(np.float32)
+
+    # --- Temporal lag features (causal, per-code) ---
+    # Data is per-code in run_pipeline_per_code; sort by ts_index for rolling
+    if "ts_index" in df.columns:
+        df = df.sort_values("ts_index").reset_index(drop=True)
+
+        rm = df["feature_row_mean"]
+        df["feature_rm_roll5"]  = rm.rolling(5, min_periods=1).mean().astype(np.float32)
+        df["feature_rm_roll20"] = rm.rolling(20, min_periods=1).mean().astype(np.float32)
+        df["feature_rm_std20"]  = rm.rolling(20, min_periods=1).std().fillna(0).astype(np.float32)
+        df["feature_rm_diff1"]  = rm.diff(1).fillna(0).astype(np.float32)
+
+        rs = df["feature_row_std"]
+        df["feature_rs_roll10"] = rs.rolling(10, min_periods=1).mean().astype(np.float32)
+
+        ts = df["ts_index"].astype(np.float32)
+        df["feature_ts_norm"] = ((ts - ts.min()) / max(ts.max() - ts.min(), 1)).astype(np.float32)
 
     return df, freq_maps
 
