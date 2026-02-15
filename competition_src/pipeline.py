@@ -1282,6 +1282,27 @@ _TUNE_CONFIGS = {
         dict(iterations=300, depth=6, learning_rate=0.01,
              subsample=0.7, reg_lambda=1.0, verbose=0, random_state=42),
     ],
+    "ExtraTrees": [
+        dict(n_estimators=200, max_depth=12, min_samples_leaf=20,
+             max_features=0.8, n_jobs=-1, random_state=42),
+        dict(n_estimators=300, max_depth=16, min_samples_leaf=10,
+             max_features=0.7, n_jobs=-1, random_state=42),
+        dict(n_estimators=500, max_depth=None, min_samples_leaf=50,
+             max_features=0.6, n_jobs=-1, random_state=42),
+    ],
+    "RandomForest": [
+        dict(n_estimators=200, max_depth=12, min_samples_leaf=20,
+             max_features=0.8, n_jobs=-1, random_state=42),
+        dict(n_estimators=300, max_depth=16, min_samples_leaf=10,
+             max_features="sqrt", n_jobs=-1, random_state=42),
+        dict(n_estimators=500, max_depth=None, min_samples_leaf=50,
+             max_features=0.6, n_jobs=-1, random_state=42),
+    ],
+    "Ridge": [
+        dict(alpha=0.1),
+        dict(alpha=1.0),
+        dict(alpha=10.0),
+    ],
 }
 
 
@@ -1308,6 +1329,15 @@ def _get_model_class(name: str):
             return CatBoostRegressor
         except ImportError:
             return None
+    elif name == "ExtraTrees":
+        from sklearn.ensemble import ExtraTreesRegressor
+        return ExtraTreesRegressor
+    elif name == "RandomForest":
+        from sklearn.ensemble import RandomForestRegressor
+        return RandomForestRegressor
+    elif name == "Ridge":
+        from sklearn.linear_model import Ridge
+        return Ridge
     return None
 
 
