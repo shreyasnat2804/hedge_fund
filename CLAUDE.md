@@ -128,7 +128,79 @@ Local data lives in `data/` (copied from `~/Desktop/Personal_projects/Hedge_fund
 - All test artifacts go under `data/models/`, `data/logs/` — the `data/` directory is the debug sandbox.
 - Checks to verify: no crashes, non-zero scores, no NaNs, no duplicate IDs, predictions not all-zero/constant.
 
+## Autonomous Mode Guardrails
+
+This repo is configured for dangerously permissive (no-confirm) Claude Code usage. These guardrails are **mandatory** — follow them even when running autonomously.
+
+### Destructive Command Blocklist
+
+NEVER run any of the following, regardless of context:
+- `rm -rf /`, `rm -rf ~`, `rm -rf .` or any recursive delete outside `data/` or `models/`
+- `git clean -fdx` (wipes untracked files including data)
+- `git reset --hard` on main (use on feature branches only)
+- `git push --force` to main/master
+- Any `DROP TABLE`, `DROP DATABASE`, or equivalent
+- `kill -9` on PIDs you didn't spawn
+- `chmod -R 777` or any recursive permission change outside this repo
+- Anything that writes to `/`, `/usr`, `/etc`, `/home` outside this project
+
+Safe deletes (OK without asking): `data/models/*`, `data/logs/*`, `catboost_info/`, `__pycache__/`, `.pyc` files.
+
+### Git Workflow (Branch-Test-Push-Merge)
+
+When making changes autonomously, follow this full workflow in one shot:
+
+1. **Branch**: Create or switch to a feature branch off main: `git checkout -b <descriptive-name>`
+   - Never commit directly to main. Always branch first.
+   - Use short descriptive names: `feat/vol-match`, `fix/nan-scores`, `refactor/pipeline`
+2. **Implement**: Make the code changes.
+3. **Smoke test**: Run a local debug test to verify no crashes:
+   ```bash
+   cd /Users/shreyasnatarajan/Desktop/Personal_projects/hedge
+   python -c "
+   from argparse import Namespace
+   import competition_lib as lib
+   args = Namespace(debug=True, max_codes=2, max_rows=None,
+                    models='HistGradientBoosting', verbose=False,
+                    base_dir='data', log_file='logs/log.txt',
+                    grouping='code', time_weight=True, ensemble=False,
+                    regime_adjust=False, volatility_match=False)
+   lib.run_pipeline_per_code(args)
+   print('SMOKE TEST PASSED')
+   "
+   ```
+   If the smoke test fails, fix the issue before committing. Do NOT commit broken code.
+4. **Commit**: Stage specific files (never `git add -A`), commit with descriptive message.
+5. **Push**: `git push -u origin <branch-name>`
+6. **Merge to main** (only if smoke test passed):
+   ```bash
+   git checkout main && git merge --no-ff <branch-name> && git push origin main
+   ```
+   If merge conflicts arise, resolve them and re-run the smoke test before pushing.
+7. **Report**: List all changed files at the end (for manual Google Drive sync).
+
+### Data Protection
+
+- NEVER modify, delete, or overwrite `train.parquet` or `test.parquet` (root or `data/`)
+- NEVER modify the scoring metric implementation in `metrics.py` (`weighted_rmse_score`, `_score_fn`)
+- NEVER commit `.parquet` files, `.env`, credentials, or files > 10MB to git
+- The `data/` directory is the local sandbox — safe to write models/logs there freely
+
+### Code Safety
+
+- Always read a file before editing it
+- Never change function signatures in `competition_lib.py` or `competition_src/__init__.py` without updating all callers
+- When adding new modules to `competition_src/`, add the import to `__init__.py`
+- Prefer editing existing files over creating new ones
+- Run the smoke test after any change to `pipeline.py`, `features.py`, `models.py`, or `metrics.py`
+
+### Resource Safety
+
+- Never run full (non-debug) pipeline locally — it will OOM or take hours. Full runs are Colab-only.
+- Always use `debug=True, max_codes=2-3` for local testing
+- Kill any process you spawn that runs longer than 5 minutes locally
+
 ## Instructions
-- Always list the changed files after you are done. I need to updated these manually on Google Drive and I need to know what files to change
-- Always provide code updates by modifying the relevant files in the /memory or /skills directories instead of pasting full blocks in the chat message to manage token usage
+- Always list the changed files after you are done. I need to update these manually on Google Drive and I need to know what files to change
+- Prefer modifying files directly over pasting full blocks in chat to manage token usage
 - After making modifications, always add, commit with a descriptive message, and push to the GitHub repo
