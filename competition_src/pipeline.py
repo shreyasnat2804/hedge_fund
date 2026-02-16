@@ -1093,6 +1093,9 @@ def run_pipeline_global(args: argparse.Namespace) -> None:
                 continue
 
             # ----- TUNE on tune set -----
+            skip_tune = getattr(args, "skip_tune", False)
+            if skip_tune:
+                configs = configs[:1]
             print(f"  Tuning ({len(configs)} configs)...")
             best_score = -1.0
             best_ratio = float("inf")
