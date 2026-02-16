@@ -136,7 +136,8 @@ def train_code(
         best_tune_score = 0.0
         best_ratio = float("inf")
 
-        if has_tune:
+        skip_tune = getattr(args, "skip_tune", False)
+        if has_tune and not skip_tune:
             for i, config in enumerate(configs):
                 m = model_class(**config)
                 _fit_model(m, X_train, y_train, w_train)
