@@ -44,6 +44,60 @@ def _fit_model(model, X, y, w):
         model.fit(X, y)
 
 
+def _fit_with_es(model_class, config, X_tr, y_tr, w_tr, X_val, y_val, model_name):
+    """Fit model with early stopping on a validation set. Returns (model, best_n_estimators).
+
+    Supported: LightGBM, XGBoost, CatBoost. Others fall back to standard fit.
+    """
+    import copy
+    es_config = copy.deepcopy(config)
+
+    # Ensure enough estimators for early stopping to kick in
+    for key in ("n_estimators", "max_iter", "iterations"):
+        if key in es_config:
+            es_config[key] = max(es_config[key], 3000)
+
+    model = model_class(**es_config)
+    best_n = es_config.get("n_estimators", es_config.get("iterations", es_config.get("max_iter", 2000)))
+
+    if model_name == "LightGBM":
+        try:
+            import lightgbm as lgb
+            model.fit(
+                X_tr, y_tr, sample_weight=w_tr,
+                eval_set=[(X_val, y_val)],
+                callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(period=-1)],
+            )
+            best_n = int(model.best_iteration_) if model.best_iteration_ and model.best_iteration_ > 0 else best_n
+        except Exception:
+            _fit_model(model, X_tr, y_tr, w_tr)
+    elif model_name == "XGBoost":
+        try:
+            model.fit(
+                X_tr, y_tr, sample_weight=w_tr,
+                eval_set=[(X_val, y_val)],
+                early_stopping_rounds=50,
+                verbose=False,
+            )
+            best_n = int(model.best_ntree_limit) if getattr(model, "best_ntree_limit", None) else best_n
+        except Exception:
+            _fit_model(model, X_tr, y_tr, w_tr)
+    elif model_name == "CatBoost":
+        try:
+            model.fit(
+                X_tr, y_tr, sample_weight=w_tr,
+                eval_set=(X_val, y_val),
+                early_stopping_rounds=50,
+            )
+            best_n = int(model.best_iteration_) if model.best_iteration_ and model.best_iteration_ > 0 else best_n
+        except Exception:
+            _fit_model(model, X_tr, y_tr, w_tr)
+    else:
+        _fit_model(model, X_tr, y_tr, w_tr)
+
+    return model, best_n
+
+
 def train_code(
     code: str,
     horizon: Optional[int],
@@ -137,16 +191,22 @@ def train_code(
         best_ratio = float("inf")
 
         skip_tune = getattr(args, "skip_tune", False)
+        best_n_estimators = None
         if has_tune and not skip_tune:
             for i, config in enumerate(configs):
-                m = model_class(**config)
-                _fit_model(m, X_train, y_train, w_train)
+                if model_name in ("LightGBM", "XGBoost", "CatBoost"):
+                    m, found_n = _fit_with_es(model_class, config, X_train, y_train, w_train.values, X_tune, y_tune, model_name)
+                else:
+                    m = model_class(**config)
+                    _fit_model(m, X_train, y_train, w_train)
+                    found_n = None
                 preds = m.predict(X_tune)
                 s, r = _score_fn(y_tune, preds, w_tune)
                 if s > best_tune_score or (s == best_tune_score and r < best_ratio):
                     best_tune_score = s
                     best_ratio = r
                     best_config = config
+                    best_n_estimators = found_n
                 del m
                 gc.collect()
 
@@ -170,12 +230,19 @@ def train_code(
         else:
             X_tt, y_tt, w_tt = X_train, y_train, w_train
 
+        # Use early-stopping n_estimators if found, to avoid overfitting
+        import copy as _copy
+        fit_config = _copy.deepcopy(best_config)
+        if best_n_estimators is not None and best_n_estimators > 10:
+            for key in ("n_estimators", "max_iter", "iterations"):
+                if key in fit_config:
+                    fit_config[key] = best_n_estimators
         t0 = time.time()
-        model = model_class(**best_config)
+        model = model_class(**fit_config)
         _fit_model(model, X_tt, y_tt, w_tt)
-        print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f}, tier={profile['tier']})")
+        print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f}, tier={profile['tier']}, n_est={best_n_estimators})")
 
-        code_models[model_name] = (model, best_config, regime_scale)
+        code_models[model_name] = (model, fit_config, regime_scale)
         del X_tt, y_tt, w_tt
         gc.collect()
 

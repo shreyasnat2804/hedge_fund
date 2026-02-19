@@ -49,7 +49,7 @@ def _get_model_class(name: str):
 
 _TUNE_CONFIGS = {
     "LightGBM": [
-        dict(n_estimators=2000, num_leaves=127, learning_rate=0.02,
+        dict(n_estimators=5000, num_leaves=127, learning_rate=0.02,
              min_child_samples=30, reg_alpha=0.1, reg_lambda=0.1,
              subsample=0.8, colsample_bytree=0.8, n_jobs=-1, verbose=-1, random_state=42),
     ],
@@ -57,12 +57,12 @@ _TUNE_CONFIGS = {
         dict(max_iter=2000, max_depth=8, learning_rate=0.02, min_samples_leaf=30, random_state=42),
     ],
     "XGBoost": [
-        dict(n_estimators=2000, max_depth=8, learning_rate=0.02,
+        dict(n_estimators=5000, max_depth=8, learning_rate=0.02,
              subsample=0.8, colsample_bytree=0.8, reg_alpha=0.1, reg_lambda=0.1,
              n_jobs=-1, verbosity=0, random_state=42),
     ],
     "CatBoost": [
-        dict(iterations=2000, depth=8, learning_rate=0.02,
+        dict(iterations=5000, depth=8, learning_rate=0.02,
              subsample=0.8, reg_lambda=1.0, verbose=0, random_state=42),
     ],
     "ExtraTrees": [
