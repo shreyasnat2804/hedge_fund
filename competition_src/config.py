@@ -9,6 +9,8 @@ TREE_MODELS = ["HistGradientBoosting"]
 
 HEAVY_MODELS = ["XGBoost", "LightGBM", "CatBoost"]
 
+RNN_MODELS = ["LSTM", "GRU"]
+
 LITE_MODELS = SGD_MODELS + TREE_MODELS + ["VotingRegressor"]
 
 RESERVOIR_SIZE = 500_000

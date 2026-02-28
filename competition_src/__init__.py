@@ -11,3 +11,4 @@ from .training import *
 from .ensemble import *
 from .pipeline import *
 from .postprocess import *
+from .rnn import *
