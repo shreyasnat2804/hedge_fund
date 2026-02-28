@@ -40,6 +40,12 @@ def _get_model_class(name: str):
     elif name == "Ridge":
         from sklearn.linear_model import Ridge
         return Ridge
+    elif name in ("LSTM", "GRU"):
+        try:
+            from .rnn import RNNRegressorWrapper
+            return RNNRegressorWrapper
+        except ImportError:
+            return None
     return None
 
 
@@ -75,6 +81,14 @@ _TUNE_CONFIGS = {
     ],
     "Ridge": [
         dict(alpha=1.0),
+    ],
+    "LSTM": [
+        dict(rnn_type="LSTM", hidden_size=128, num_layers=2, dropout=0.3,
+             seq_len=20, lr=1e-3, batch_size=512, epochs=50, patience=5, weight_decay=1e-4),
+    ],
+    "GRU": [
+        dict(rnn_type="GRU", hidden_size=128, num_layers=2, dropout=0.3,
+             seq_len=20, lr=1e-3, batch_size=512, epochs=50, patience=5, weight_decay=1e-4),
     ],
 }
 
@@ -189,6 +203,21 @@ def get_tune_configs(model_name: str, signal_tier: str = "medium") -> List[dict]
     base = _TUNE_CONFIGS.get(model_name, [])
     if not base:
         return base
+
+    # RNN models: adjust dropout/capacity by signal tier
+    if model_name in ("LSTM", "GRU"):
+        configs = [copy.deepcopy(c) for c in base]
+        if signal_tier == "weak":
+            for c in configs:
+                c["dropout"] = min(0.5, c.get("dropout", 0.3) + 0.1)
+                c["hidden_size"] = max(64, c.get("hidden_size", 128) // 2)
+                c["weight_decay"] = c.get("weight_decay", 1e-4) * 3
+        elif signal_tier == "strong":
+            for c in configs:
+                c["dropout"] = max(0.1, c.get("dropout", 0.3) - 0.1)
+                c["hidden_size"] = c.get("hidden_size", 128) * 2
+                c["weight_decay"] = c.get("weight_decay", 1e-4) * 0.3
+        return configs
 
     if signal_tier == "weak":
         # More estimators, deeper trees, stronger regularization

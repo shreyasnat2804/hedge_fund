@@ -10,6 +10,7 @@ from .tuning import _get_model_class, get_tune_configs, profile_code_signal, _TU
 from .preprocessing import _preprocess_simple, _get_feature_cols
 from .features import load_code_data
 from .utils import print_ram_usage
+from .config import RNN_MODELS
 
 
 def _score_fn(y, pred, w):
@@ -171,6 +172,24 @@ def train_code(
     result["signal_profile"] = profile
     print(f"  Signal: tier={profile['tier']}, corr={profile['best_corr']}, ridge={profile['ridge_score']}, y_std={profile['y_std']}")
 
+    # ----- Helper: encode series IDs for RNN -----
+    is_rnn_requested = any(m in RNN_MODELS for m in requested)
+    if is_rnn_requested:
+        from .rnn import encode_series
+        series_all = encode_series(df_all)
+        ts_all = df_all["ts_index"].values
+
+        train_mask = df_all["ts_index"] < train_cutoff
+        tune_mask = (df_all["ts_index"] >= train_cutoff) & (df_all["ts_index"] < val_cutoff)
+        val_mask = df_all["ts_index"] >= val_cutoff
+
+        series_train = series_all[train_mask.values]
+        ts_train_arr = ts_all[train_mask.values]
+        series_tune = series_all[tune_mask.values] if has_tune else None
+        ts_tune_arr = ts_all[tune_mask.values] if has_tune else None
+        series_val = series_all[val_mask.values]
+        ts_val_arr = ts_all[val_mask.values]
+
     # ----- 3. TUNE & TRAIN PER MODEL -----
     code_models = {}
 
@@ -185,6 +204,8 @@ def train_code(
             print(f"  {model_name}: no tuning configs, skipping")
             continue
 
+        is_rnn = model_name in RNN_MODELS
+
         # Tune on tune set
         best_config = configs[0]
         best_tune_score = 0.0
@@ -194,7 +215,18 @@ def train_code(
         best_n_estimators = None
         if has_tune and not skip_tune:
             for i, config in enumerate(configs):
-                if model_name in ("LightGBM", "XGBoost", "CatBoost"):
+                if is_rnn:
+                    m = model_class(**config)
+                    m.set_series_info(series_train, ts_train_arr, split="train")
+                    m.set_series_info(series_tune, ts_tune_arr, split="val")
+                    m.fit(X_train, y_train, sample_weight=w_train.values,
+                          X_val=X_tune, y_val=y_tune, w_val=w_tune,
+                          val_series=series_tune, val_ts=ts_tune_arr)
+                    # Set up prediction context
+                    m.set_series_info(series_tune, ts_tune_arr, split="predict")
+                    m.set_history(X_train.values, ts_train_arr, series_train)
+                    found_n = None
+                elif model_name in ("LightGBM", "XGBoost", "CatBoost"):
                     m, found_n = _fit_with_es(model_class, config, X_train, y_train, w_train.values, X_tune, y_tune, model_name)
                 else:
                     m = model_class(**config)
@@ -239,7 +271,18 @@ def train_code(
                     fit_config[key] = best_n_estimators
         t0 = time.time()
         model = model_class(**fit_config)
-        _fit_model(model, X_tt, y_tt, w_tt)
+        if is_rnn:
+            # RNN: set series info for train+tune combined
+            if has_tune:
+                series_tt = np.concatenate([series_train, series_tune])
+                ts_tt_arr = np.concatenate([ts_train_arr, ts_tune_arr])
+            else:
+                series_tt = series_train
+                ts_tt_arr = ts_train_arr
+            model.set_series_info(series_tt, ts_tt_arr, split="train")
+            model.fit(X_tt, y_tt, sample_weight=w_tt)
+        else:
+            _fit_model(model, X_tt, y_tt, w_tt)
         print(f"  {model_name}: trained ({time.time()-t0:.1f}s, tune={best_tune_score:.4f}, tier={profile['tier']}, n_est={best_n_estimators})")
 
         code_models[model_name] = (model, fit_config, regime_scale)
@@ -255,6 +298,18 @@ def train_code(
 
         for model_name, (model, _, reg_scale) in code_models.items():
             try:
+                if model_name in RNN_MODELS:
+                    # Set prediction context: history = train+tune, predict = val
+                    if has_tune:
+                        hist_X = np.vstack([X_train.values, df_tune[features].values])
+                        hist_ts = np.concatenate([ts_train_arr, ts_tune_arr])
+                        hist_series = np.concatenate([series_train, series_tune])
+                    else:
+                        hist_X = X_train.values
+                        hist_ts = ts_train_arr
+                        hist_series = series_train
+                    model.set_series_info(series_val, ts_val_arr, split="predict")
+                    model.set_history(hist_X, hist_ts, hist_series)
                 preds = model.predict(X_val)
             except Exception:
                 preds = np.zeros(len(df_val))
@@ -295,7 +350,12 @@ def train_code(
         else:
             w_all = df_all["weight"]
 
-        _fit_model(final_model, df_all[features], df_all["y_target"], w_all)
+        is_rnn = model_name in RNN_MODELS
+        if is_rnn:
+            final_model.set_series_info(series_all, ts_all, split="train")
+            final_model.fit(df_all[features], df_all["y_target"], sample_weight=w_all)
+        else:
+            _fit_model(final_model, df_all[features], df_all["y_target"], w_all)
 
         df_test = load_code_data(test_parquet, code, horizon=horizon)
         if not df_test.empty:
@@ -304,6 +364,12 @@ def train_code(
             ids = df_test["id"].values if "id" in df_test.columns else df_test.index.values
 
             try:
+                if is_rnn:
+                    from .rnn import encode_series as _enc_series
+                    test_series = _enc_series(df_test)
+                    test_ts = df_test["ts_index"].values
+                    final_model.set_series_info(test_series, test_ts, split="predict")
+                    final_model.set_history(df_all[features].values, ts_all, series_all)
                 preds = final_model.predict(df_test[test_features])
             except Exception:
                 preds = np.zeros(len(df_test))
