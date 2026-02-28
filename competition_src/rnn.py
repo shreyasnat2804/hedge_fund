@@ -238,6 +238,8 @@ class RNNRegressorWrapper:
         ).to(self.device_)
 
         train_ds = TimeSeriesDataset(X, y, w, series, ts, self.seq_len)
+        print(f"    {self.rnn_type}: device={self.device_}, samples={len(train_ds)}, "
+              f"features={n_features}, seq_len={self.seq_len}, epochs={self.epochs}")
         train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True,
                                   num_workers=0, pin_memory=self.device_.type == "cuda")
 
@@ -306,18 +308,25 @@ class RNNRegressorWrapper:
                 n_batches += 1
 
             scheduler.step()
+            avg_loss = total_loss / max(n_batches, 1)
 
             # Early stopping on validation
             if val_loader is not None:
                 val_loss = self._eval_loss(val_loader)
+                marker = ""
                 if val_loss < best_val_loss - 1e-6:
                     best_val_loss = val_loss
                     patience_counter = 0
                     best_state = {k: v.cpu().clone() for k, v in self.model_.state_dict().items()}
+                    marker = " *"
                 else:
                     patience_counter += 1
                     if patience_counter >= self.patience:
+                        print(f"      epoch {epoch+1}/{self.epochs}: train={avg_loss:.4f} val={val_loss:.4f} (early stop)")
                         break
+                print(f"      epoch {epoch+1}/{self.epochs}: train={avg_loss:.4f} val={val_loss:.4f}{marker}")
+            else:
+                print(f"      epoch {epoch+1}/{self.epochs}: train={avg_loss:.4f}")
 
         if best_state is not None:
             self.model_.load_state_dict(best_state)

@@ -83,12 +83,12 @@ _TUNE_CONFIGS = {
         dict(alpha=1.0),
     ],
     "LSTM": [
-        dict(rnn_type="LSTM", hidden_size=128, num_layers=2, dropout=0.3,
-             seq_len=20, lr=1e-3, batch_size=512, epochs=50, patience=5, weight_decay=1e-4),
+        dict(rnn_type="LSTM", hidden_size=64, num_layers=1, dropout=0.3,
+             seq_len=10, lr=3e-3, batch_size=1024, epochs=15, patience=3, weight_decay=1e-4),
     ],
     "GRU": [
-        dict(rnn_type="GRU", hidden_size=128, num_layers=2, dropout=0.3,
-             seq_len=20, lr=1e-3, batch_size=512, epochs=50, patience=5, weight_decay=1e-4),
+        dict(rnn_type="GRU", hidden_size=64, num_layers=1, dropout=0.3,
+             seq_len=10, lr=3e-3, batch_size=1024, epochs=15, patience=3, weight_decay=1e-4),
     ],
 }
 
@@ -210,12 +210,12 @@ def get_tune_configs(model_name: str, signal_tier: str = "medium") -> List[dict]
         if signal_tier == "weak":
             for c in configs:
                 c["dropout"] = min(0.5, c.get("dropout", 0.3) + 0.1)
-                c["hidden_size"] = max(64, c.get("hidden_size", 128) // 2)
+                c["hidden_size"] = max(32, c.get("hidden_size", 64) // 2)
                 c["weight_decay"] = c.get("weight_decay", 1e-4) * 3
         elif signal_tier == "strong":
             for c in configs:
                 c["dropout"] = max(0.1, c.get("dropout", 0.3) - 0.1)
-                c["hidden_size"] = c.get("hidden_size", 128) * 2
+                c["hidden_size"] = min(128, c.get("hidden_size", 64) * 2)
                 c["weight_decay"] = c.get("weight_decay", 1e-4) * 0.3
         return configs
 
