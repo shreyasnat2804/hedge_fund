@@ -84,12 +84,12 @@ _TUNE_CONFIGS = {
     ],
     "LSTM": [
         dict(rnn_type="LSTM", hidden_size=32, num_layers=1, dropout=0.2,
-             seq_len=5, lr=5e-3, batch_size=2048, epochs=10, patience=3,
+             seq_len=5, lr=3e-3, batch_size=8192, epochs=10, patience=3,
              weight_decay=1e-4, top_k_features=10),
     ],
     "GRU": [
         dict(rnn_type="GRU", hidden_size=32, num_layers=1, dropout=0.2,
-             seq_len=5, lr=5e-3, batch_size=2048, epochs=10, patience=3,
+             seq_len=5, lr=3e-3, batch_size=8192, epochs=10, patience=3,
              weight_decay=1e-4, top_k_features=10),
     ],
 }
