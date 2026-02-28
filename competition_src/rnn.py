@@ -12,7 +12,7 @@ from torch.utils.data import Dataset, DataLoader
 class TimeSeriesDataset(Dataset):
     """Sliding-window dataset that groups rows by series and sorts by time."""
 
-    def __init__(self, X, y, w, series_ids, ts_indices, seq_len=20):
+    def __init__(self, X, y, w, series_ids, ts_indices, seq_len=20, min_target_ts=None):
         self.seq_len = seq_len
         self.samples = []  # list of (X_window, y_target, w_target)
 
@@ -35,6 +35,7 @@ class TimeSeriesDataset(Dataset):
             X_s = X[idx]
             y_s = y[idx]
             w_s = w[idx]
+            ts_s = ts_indices[idx]
 
             n = len(idx)
             if n == 0:
@@ -45,10 +46,13 @@ class TimeSeriesDataset(Dataset):
                 pad_len = seq_len - n
                 X_pad = np.zeros((pad_len, n_features), dtype=np.float32)
                 X_win = np.vstack([X_pad, X_s])
-                self.samples.append((X_win, y_s[-1], w_s[-1]))
+                if min_target_ts is None or ts_s[-1] >= min_target_ts:
+                    self.samples.append((X_win, y_s[-1], w_s[-1]))
             else:
                 # sliding windows
                 for i in range(seq_len, n + 1):
+                    if min_target_ts is not None and ts_s[i - 1] < min_target_ts:
+                        continue
                     X_win = X_s[i - seq_len:i]
                     self.samples.append((X_win, y_s[i - 1], w_s[i - 1]))
 
@@ -250,19 +254,16 @@ class RNNRegressorWrapper:
             v_ts = val_ts if val_ts is not None else self._val_ts
             w_v = np.asarray(w_val, dtype=np.float32) if w_val is not None else np.ones(len(y_val), dtype=np.float32)
             if v_series is not None and v_ts is not None:
-                # Build val dataset with train history for context
+                # Build val dataset with train history for context,
+                # but only emit windows whose target is a val row
                 all_X = np.vstack([X, np.asarray(X_val, dtype=np.float32)])
                 all_y = np.concatenate([y, np.asarray(y_val, dtype=np.float32)])
                 all_w = np.concatenate([w, w_v])
                 all_series = np.concatenate([series, v_series])
                 all_ts = np.concatenate([ts, v_ts])
-                val_ds = TimeSeriesDataset(all_X, all_y, all_w, all_series, all_ts, self.seq_len)
-                # Only keep samples that correspond to val rows
-                # val rows are those with ts >= min(val_ts)
-                val_min_ts = v_ts.min()
-                # We need to rebuild - create from combined but the targets we score
-                # are only the val portion. Simpler: just build val with combined data
-                # and the sliding windows will naturally include train history.
+                val_min_ts = int(v_ts.min())
+                val_ds = TimeSeriesDataset(all_X, all_y, all_w, all_series, all_ts,
+                                           self.seq_len, min_target_ts=val_min_ts)
                 val_loader = DataLoader(val_ds, batch_size=self.batch_size, shuffle=False,
                                         num_workers=0, pin_memory=self.device_.type == "cuda")
 
