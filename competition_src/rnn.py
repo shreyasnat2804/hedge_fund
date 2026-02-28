@@ -173,7 +173,7 @@ class RNNRegressorWrapper:
 
     def __init__(self, rnn_type="LSTM", hidden_size=128, num_layers=2,
                  dropout=0.3, seq_len=20, lr=1e-3, batch_size=512,
-                 epochs=50, patience=5, weight_decay=1e-4):
+                 epochs=50, patience=5, weight_decay=1e-4, top_k_features=10):
         self.rnn_type = rnn_type
         self.hidden_size = hidden_size
         self.num_layers = num_layers
@@ -184,9 +184,11 @@ class RNNRegressorWrapper:
         self.epochs = epochs
         self.patience = patience
         self.weight_decay = weight_decay
+        self.top_k_features = top_k_features
 
         self.model_ = None
         self.device_ = None
+        self._selected_features = None  # indices of top-k features
 
         # Series info set externally before fit/predict
         self._train_series = None
@@ -218,12 +220,50 @@ class RNNRegressorWrapper:
         self._hist_ts = np.asarray(ts_indices)
         self._hist_series = np.asarray(series_ids)
 
+    def _select_features(self, X, y, w):
+        """Select top-k features by weighted absolute correlation with target."""
+        k = self.top_k_features
+        if k is None or k >= X.shape[1]:
+            self._selected_features = np.arange(X.shape[1])
+            return X
+
+        correlations = np.zeros(X.shape[1])
+        w_sum = w.sum()
+        if w_sum > 0:
+            y_mean = np.average(y, weights=w)
+            y_c = y - y_mean
+            y_std = np.sqrt(np.sum(w * y_c ** 2) / w_sum)
+            if y_std > 1e-12:
+                for j in range(X.shape[1]):
+                    col = X[:, j]
+                    col_mean = np.average(col, weights=w)
+                    col_c = col - col_mean
+                    col_std = np.sqrt(np.sum(w * col_c ** 2) / w_sum)
+                    if col_std > 1e-12:
+                        cov = np.sum(w * col_c * y_c) / w_sum
+                        correlations[j] = abs(cov / (col_std * y_std))
+
+        top_idx = np.argsort(correlations)[-k:]
+        self._selected_features = np.sort(top_idx)
+        return X[:, self._selected_features]
+
+    def _apply_feature_selection(self, X):
+        """Apply saved feature selection to new data."""
+        if self._selected_features is not None:
+            return X[:, self._selected_features]
+        return X
+
     def fit(self, X, y, sample_weight=None,
             X_val=None, y_val=None, w_val=None,
             val_series=None, val_ts=None):
         X = np.asarray(X, dtype=np.float32)
         y = np.asarray(y, dtype=np.float32)
         w = np.asarray(sample_weight, dtype=np.float32) if sample_weight is not None else np.ones(len(y), dtype=np.float32)
+
+        # Select top-k features
+        X = self._select_features(X, y, w)
+        if X_val is not None:
+            X_val = self._apply_feature_selection(np.asarray(X_val, dtype=np.float32))
 
         series = self._train_series
         ts = self._train_ts
@@ -243,7 +283,7 @@ class RNNRegressorWrapper:
 
         train_ds = TimeSeriesDataset(X, y, w, series, ts, self.seq_len)
         print(f"    {self.rnn_type}: device={self.device_}, samples={len(train_ds)}, "
-              f"features={n_features}, seq_len={self.seq_len}, epochs={self.epochs}")
+              f"features={n_features}/{self.top_k_features}sel, seq_len={self.seq_len}, epochs={self.epochs}")
         train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True,
                                   num_workers=0, pin_memory=self.device_.type == "cuda")
 
@@ -355,7 +395,7 @@ class RNNRegressorWrapper:
             return np.zeros(len(X))
 
         self.model_.eval()
-        X = np.asarray(X, dtype=np.float32)
+        X = self._apply_feature_selection(np.asarray(X, dtype=np.float32))
 
         pred_series = self._pred_series
         pred_ts = self._pred_ts
@@ -371,6 +411,8 @@ class RNNRegressorWrapper:
             hist_X = np.empty((0, X.shape[1]), dtype=np.float32)
             hist_ts = np.array([], dtype=np.int64)
             hist_series = np.array([], dtype=pred_series.dtype)
+        else:
+            hist_X = self._apply_feature_selection(hist_X)
 
         ds = PredictDataset(hist_X, hist_ts, hist_series,
                             X, pred_ts, pred_series, self.seq_len)

@@ -83,12 +83,14 @@ _TUNE_CONFIGS = {
         dict(alpha=1.0),
     ],
     "LSTM": [
-        dict(rnn_type="LSTM", hidden_size=64, num_layers=1, dropout=0.3,
-             seq_len=10, lr=5e-3, batch_size=2048, epochs=8, patience=2, weight_decay=1e-4),
+        dict(rnn_type="LSTM", hidden_size=32, num_layers=1, dropout=0.2,
+             seq_len=5, lr=5e-3, batch_size=2048, epochs=10, patience=3,
+             weight_decay=1e-4, top_k_features=10),
     ],
     "GRU": [
-        dict(rnn_type="GRU", hidden_size=64, num_layers=1, dropout=0.3,
-             seq_len=10, lr=5e-3, batch_size=2048, epochs=8, patience=2, weight_decay=1e-4),
+        dict(rnn_type="GRU", hidden_size=32, num_layers=1, dropout=0.2,
+             seq_len=5, lr=5e-3, batch_size=2048, epochs=10, patience=3,
+             weight_decay=1e-4, top_k_features=10),
     ],
 }
 
@@ -209,14 +211,16 @@ def get_tune_configs(model_name: str, signal_tier: str = "medium") -> List[dict]
         configs = [copy.deepcopy(c) for c in base]
         if signal_tier == "weak":
             for c in configs:
-                c["dropout"] = min(0.5, c.get("dropout", 0.3) + 0.1)
-                c["hidden_size"] = max(32, c.get("hidden_size", 64) // 2)
+                c["dropout"] = min(0.5, c.get("dropout", 0.2) + 0.1)
+                c["hidden_size"] = max(16, c.get("hidden_size", 32) // 2)
                 c["weight_decay"] = c.get("weight_decay", 1e-4) * 3
+                c["top_k_features"] = max(5, c.get("top_k_features", 10) // 2)
         elif signal_tier == "strong":
             for c in configs:
-                c["dropout"] = max(0.1, c.get("dropout", 0.3) - 0.1)
-                c["hidden_size"] = min(128, c.get("hidden_size", 64) * 2)
+                c["dropout"] = max(0.1, c.get("dropout", 0.2) - 0.05)
+                c["hidden_size"] = min(64, c.get("hidden_size", 32) * 2)
                 c["weight_decay"] = c.get("weight_decay", 1e-4) * 0.3
+                c["top_k_features"] = min(20, c.get("top_k_features", 10) * 2)
         return configs
 
     if signal_tier == "weak":
