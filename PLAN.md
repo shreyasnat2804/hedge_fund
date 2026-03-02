@@ -4,7 +4,10 @@
 
 Current best ensemble score: 0.131 (7-model ensemble). ExtraTrees/RandomForest/Ridge all scored 0.000 individually. XGBoost jumped to 0.130, CatBoost 0.098, HGB 0.115, LightGBM 0.111. Three changes to improve further.
 
-## STATUS: NOT YET IMPLEMENTED — implement all three changes below
+## STATUS: ALL THREE CHANGES IMPLEMENTED
+- Change 1: Row-level features added to `preprocessing.py` (plus temporal features)
+- Change 2: `driver.ipynb` MODELS_TO_RUN updated to LightGBM/HGB/XGBoost/CatBoost
+- Change 3: GradientBoosting stacking meta-learner in `pipeline.py`
 
 ---
 
