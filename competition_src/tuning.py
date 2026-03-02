@@ -1,7 +1,37 @@
 
 import copy
+import subprocess
 import numpy as np
 from typing import Any, Dict, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# GPU helpers
+# ---------------------------------------------------------------------------
+
+def _detect_gpu() -> bool:
+    """Return True if a CUDA GPU is available (nvidia-smi check)."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi"], capture_output=True, timeout=5
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _patch_gpu_config(config: dict, model_name: str) -> dict:
+    """Return a copy of config with GPU device flags added."""
+    c = copy.deepcopy(config)
+    if model_name == "LightGBM":
+        c["device"] = "gpu"
+    elif model_name == "XGBoost":
+        c["tree_method"] = "hist"
+        c["device"] = "cuda"
+    elif model_name == "CatBoost":
+        c["task_type"] = "GPU"
+        c.pop("n_jobs", None)  # CatBoost GPU ignores n_jobs
+    return c
 
 
 # ---------------------------------------------------------------------------
@@ -200,8 +230,8 @@ def _scale_config(config: dict, model_name: str,
     return c
 
 
-def get_tune_configs(model_name: str, signal_tier: str = "medium") -> List[dict]:
-    """Return HP configs adapted to signal strength."""
+def get_tune_configs(model_name: str, signal_tier: str = "medium", use_gpu: bool = False) -> List[dict]:
+    """Return HP configs adapted to signal strength, optionally with GPU flags."""
     base = _TUNE_CONFIGS.get(model_name, [])
     if not base:
         return base
@@ -224,10 +254,13 @@ def get_tune_configs(model_name: str, signal_tier: str = "medium") -> List[dict]
         return configs
 
     if signal_tier == "weak":
-        # More estimators, deeper trees, stronger regularization
-        return [_scale_config(c, model_name, n_estimators_mult=2.0, max_depth_add=2, reg_mult=2.0) for c in base]
+        configs = [_scale_config(c, model_name, n_estimators_mult=2.0, max_depth_add=2, reg_mult=2.0) for c in base]
     elif signal_tier == "strong":
-        # Fewer estimators, shallower trees, lighter regularization
-        return [_scale_config(c, model_name, n_estimators_mult=0.5, max_depth_add=-2, reg_mult=0.5) for c in base]
+        configs = [_scale_config(c, model_name, n_estimators_mult=0.5, max_depth_add=-2, reg_mult=0.5) for c in base]
     else:
-        return [copy.deepcopy(c) for c in base]
+        configs = [copy.deepcopy(c) for c in base]
+
+    if use_gpu and model_name in ("LightGBM", "XGBoost", "CatBoost"):
+        configs = [_patch_gpu_config(c, model_name) for c in configs]
+
+    return configs

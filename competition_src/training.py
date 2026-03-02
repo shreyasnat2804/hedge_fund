@@ -199,7 +199,8 @@ def train_code(
             print(f"  {model_name}: not installed, skipping")
             continue
 
-        configs = get_tune_configs(model_name, profile["tier"])
+        use_gpu = getattr(args, "use_gpu", False)
+        configs = get_tune_configs(model_name, profile["tier"], use_gpu=use_gpu)
         if not configs:
             print(f"  {model_name}: no tuning configs, skipping")
             continue
